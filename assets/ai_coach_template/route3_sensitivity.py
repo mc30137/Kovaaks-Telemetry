@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from route3_evidence import (
     _compact_shot_csv_rows, _reversal_latency, _route3_is_beam_like,
-    _route3_is_valid_3d, _tracking_gain,
+    _route3_is_valid_3d, _tracking_gain, _finite_number,
 )
 
 def _extract_session_cm_per_360(data: Dict[str, Any]) -> Optional[float]:
@@ -18,7 +18,7 @@ def _extract_session_cm_per_360(data: Dict[str, Any]) -> Optional[float]:
         return None
     for key in ("cm_per_360", "empirical_cm_per_360"):
         val = sens.get(key)
-        if isinstance(val, (int, float)) and 1.0 < float(val) < 250.0:
+        if _finite_number(val) and 1.0 < val < 250.0:
             return float(val)
     return None
 
@@ -27,14 +27,16 @@ def _landing_gain_medians(data: Dict[str, Any]) -> List[Optional[float]]:
     """与桌面 SensLab 一致：原始 JSON 与紧凑 CSV 均先算单局各角度段的中位数。"""
     events = data.get("shot_events") or []
     if events:
-        pairs = ((ev.get("flick_angle_deg"), ev.get("landing_ratio")) for ev in events)
+        pairs = ((ev.get("flick_angle_deg"), ev.get("landing_ratio")) for ev in events
+                 if isinstance(ev, dict) and _finite_number(ev.get("flick_angle_deg"))
+                 and _finite_number(ev.get("landing_ratio")))
     else:
         pairs = ((cols[6], cols[13]) for cols in _compact_shot_csv_rows(data) if len(cols) >= 14)
     bands: List[List[float]] = [[], [], []]
     for angle, ratio in pairs:
         try:
             angle, ratio = abs(float(angle)), float(ratio)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if 0.1 < ratio <= 3.0 and math.isfinite(angle):
             bands[0 if angle < 3 else 1 if angle <= 18 else 2].append(ratio)
@@ -115,38 +117,38 @@ def _build_sensitivity_bucket_comparison_markdown(
 
         for _ts, _cm, d in scored:
             ov = d.get("overall_summary") or {}
-            if isinstance(ov.get("accuracy_pct"), (int, float)):
+            if _finite_number(ov.get("accuracy_pct")):
                 accs.append(float(ov["accuracy_pct"]))
             fk = d.get("flick_kinetics") or {}
             if not _route3_is_beam_like(d):
                 if fk.get("total_flicks_analyzed") != 0:
                     il = fk.get("initial_landing_classification_pct") or {}
                     for key, values in (("on_target_initial", on_t), ("overshoot", over), ("undershoot", under)):
-                        if isinstance(il.get(key), (int, float)):
+                        if _finite_number(il.get(key)):
                             values.append(float(il[key]))
                     micro = (d.get("reaction_time_funnel_ms") or {}).get("micro_correction_avg")
-                    if isinstance(micro, (int, float)):
+                    if _finite_number(micro) and micro >= 0:
                         micros.append(float(micro))
                 for bucket, value in zip((g_micro, g_wrist, g_arm), _landing_gain_medians(d)):
                     if value is not None:
                         bucket.append(value)
             sm = d.get("smoothness_and_mechanics") or {}
-            if isinstance(sm.get("high_freq_tremor_8_25hz_power_ratio"), (int, float)):
+            if _finite_number(sm.get("high_freq_tremor_8_25hz_power_ratio")):
                 tremors.append(float(sm["high_freq_tremor_8_25hz_power_ratio"]))
-            if isinstance(sm.get("log_dimensionless_jerk_avg"), (int, float)) and abs(float(sm["log_dimensionless_jerk_avg"])) > 1e-4:
+            if _finite_number(sm.get("log_dimensionless_jerk_avg")) and abs(sm["log_dimensionless_jerk_avg"]) > 1e-4:
                 ldljs.append(float(sm["log_dimensionless_jerk_avg"]))
             tr = d.get("tracking_analysis") or {}
             gain = _tracking_gain(tr)
             if gain is not None:
                 tr_gains.append(gain)
-            if tr.get("applicable") and isinstance(tr.get("steady_state_rmse_deg"), (int, float)):
+            if tr.get("applicable") is True and _finite_number(tr.get("steady_state_rmse_deg")):
                 tr_rmses.append(float(tr["steady_state_rmse_deg"]))
             rev = _reversal_latency(tr)
             if rev is not None:
                 tr_revs.append(rev)
             sens = ((d.get("session_meta") or {}).get("sensitivity") or {})
             r2 = sens.get("empirical_yaw_r2")
-            if isinstance(r2, (int, float)) and float(r2) > 0.01:
+            if _finite_number(r2) and r2 > 0.01:
                 r2s.append(float(r2))
 
         def _f(v: Optional[float], fmt: str) -> str:

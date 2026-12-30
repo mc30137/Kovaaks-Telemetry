@@ -292,11 +292,16 @@ pub(crate) fn generate_standalone_html_report(
 
     let mut tension_sigs_html = String::new();
     for sig in &insights.tension.signals {
+        let score = if sig.score == 0 {
+            "—".to_string()
+        } else {
+            format!("{} / 100", sig.score)
+        };
         let _ = write!(
             tension_sigs_html,
-            r#"<div class="sig-box"><span>{}</span><strong>{} / 100</strong><small>{}</small></div>"#,
+            r#"<div class="sig-box"><span>{}</span><strong>{}</strong><small>{}</small></div>"#,
             escape_html(sig.name),
-            sig.score,
+            score,
             escape_html(&sig.value_text)
         );
     }

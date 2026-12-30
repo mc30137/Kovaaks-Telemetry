@@ -23,6 +23,10 @@ pub struct KillEvent {
 /// 只有在窗口内观测到开火 / 命中 / 伤害计数增量或左键按下，才认定该消失由射击造成。
 pub(crate) const KILL_EVIDENCE_WINDOW_MS: f64 = 250.0;
 
+fn damage_increased(prev: f32, curr: f32) -> bool {
+    prev.is_finite() && curr.is_finite() && curr > prev
+}
+
 /// 预计算「射击证据」=(时间戳, 帧索引)（按时间升序）：武器计数器正增量（开火 / 命中 / 伤害）或左键按下。
 ///
 /// 计数器证据的口径与 `exporter::ai_coach_schema`（`compute_counter_spans` /
@@ -50,7 +54,7 @@ fn collect_shot_evidence_times(frames: &[WorldFrameSnapshot]) -> Vec<(f64, usize
                 counter_delta = same_weapon
                     && (f.shots_fired_total > prev.shots_fired_total
                         || f.shots_hit_total > prev.shots_hit_total
-                        || f.damage_total > prev.damage_total);
+                        || damage_increased(prev.damage_total, f.damage_total));
             }
             // 基线只跟随「有效读数帧」，无效帧不参与也不污染基线
             prev_valid = Some(f);
@@ -139,7 +143,8 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             || curr.weapon_actor_id == 0
             || p.weapon_actor_id == curr.weapon_actor_id;
         same_weapon
-            && (curr.shots_hit_total > p.shots_hit_total || curr.damage_total > p.damage_total)
+            && (curr.shots_hit_total > p.shots_hit_total
+                || damage_increased(p.damage_total, curr.damage_total))
     };
 
     for k in 1..frames.len() {
@@ -155,9 +160,12 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             let (trigger, confirmed) = match curr_bots.iter().find(|b| b.actor_id == prev_bot.actor_id) {
                 None => (Some(KillTrigger::Disappeared), !has_capture_gap),
                 Some(curr_bot) => {
-                    let hp_dropped_to_zero = prev_bot.health > 0.0 && curr_bot.health <= 0.0;
+                    let hp_dropped_to_zero = prev_bot.health.is_finite()
+                        && curr_bot.health.is_finite()
+                        && prev_bot.health > 0.0 && curr_bot.health <= 0.0;
                     // 仅在相邻帧连续且无采集断档时才允许通过 >50cm 位移判定同 Actor 瞬移重生
-                    let respawn_jump = !has_capture_gap && respawn_jump(prev_bot, curr_bot);
+                    let respawn_jump =
+                        !has_capture_gap && dt_ms > 0.0 && respawn_jump(prev_bot, curr_bot);
                     if hp_dropped_to_zero {
                         (Some(KillTrigger::HpDroppedToZero), true)
                     } else if respawn_jump {
@@ -245,8 +253,8 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                 }
                 let t_kill = t_curr;
                 // 计算 TTK：优先用距上一次击杀的时间差，首杀用首枪或对局起始到击杀的时间
-                let ttk_ms = if let Some(prev_t) = last_kill_t_ms {
-                    Some((t_kill - prev_t).max(0.0) as f32)
+                let elapsed = if let Some(prev_t) = last_kill_t_ms {
+                    t_kill - prev_t
                 } else {
                     let first_ref = shots
                         .iter()
@@ -255,11 +263,12 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                         .unwrap_or(frames[0].timestamp_ms);
                     let dt = t_kill - first_ref;
                     if dt > 0.0 {
-                        Some(dt as f32)
+                        dt
                     } else {
-                        Some((t_kill - frames[0].timestamp_ms).max(0.0) as f32)
+                        t_kill - frames[0].timestamp_ms
                     }
                 };
+                let ttk_ms = (elapsed as f32).is_finite().then(|| elapsed.max(0.0) as f32);
                 last_kill_t_ms = Some(t_kill);
                 kills.push(KillEvent {
                     frame_idx: k,
@@ -288,7 +297,7 @@ pub fn analyze_target_switching(
     let mut path_sum = 0.0;
     for pair in flicks.windows(2) {
         let (prev, curr) = (&pair[0], &pair[1]);
-        if !curr.sub.has_path {
+        if !curr.sub.has_path || !(0.0..=1.0).contains(&curr.sub.path_eff) {
             continue;
         }
         let id = curr.shot.projection.actor_id;
@@ -319,6 +328,9 @@ pub fn analyze_target_switching(
         let mut stop_t = frames[k].timestamp_ms;
         for j in (k + 1)..frames.len() {
             let dt = frames[j].timestamp_ms - frames[k].timestamp_ms;
+            if !(dt as f32).is_finite() || dt < 0.0 || frames[j].capture_gap {
+                break;
+            }
             if dt > 500.0 {
                 stop_t = frames[j].timestamp_ms;
                 break;
@@ -363,7 +375,9 @@ pub fn analyze_target_switching(
         }
 
         let start_idx = flicks[i].sub.segment_start_idx;
-        let start_frame = &frames[start_idx];
+        let Some(start_frame) = frames.get(start_idx) else {
+            continue;
+        };
         let candidates: Vec<&BotSnapshot> = active_bots(start_frame)
             .iter()
             .filter(|b| b.actor_id != prev_id)

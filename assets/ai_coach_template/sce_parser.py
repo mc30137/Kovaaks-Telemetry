@@ -24,9 +24,10 @@ _SCE_INDEX: Optional[Dict[str, str]] = None
 
 def _sf(v: Any, default: float = 0.0) -> float:
     try:
-        return float(v)
-    except Exception:
+        number = float(v)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _si(v: Any, default: int = 0) -> int:
@@ -138,11 +139,18 @@ def parse_sce_file(
             if cur_type == "Weapon Profile":
                 ordered_weapons.append(dict(cur_data))
 
-    with open(path, encoding="utf-8", errors="ignore") as f:
+    # Decode only the text before [Map Data]. TextIO read-ahead may otherwise
+    # reject a valid header because of unrelated binary bytes after the marker.
+    with open(path, "rb") as f:
         for raw_line in f:
-            ln = raw_line.strip()
+            try:
+                ln = raw_line.decode("utf-8-sig").strip()
+            except UnicodeDecodeError:
+                return None
             if not ln:
                 continue
+            if "\x00" in ln or (ln.startswith("[") and not ln.endswith("]")):
+                return None
             if ln == "[Map Data]":
                 _flush()
                 break
@@ -155,12 +163,20 @@ def parse_sce_file(
                 k, v = ln.split("=", 1)
                 k = k.strip()
                 v = v.strip()
+                if k in ("Timelimit", "Duration", "TimeBetweenShots", "ReloadTime",
+                         "MinRespawnDelay", "MaxRespawnDelay", "MainBBRadius", "MainBBHeight",
+                         "MaxHealth", "DamagePerShot", "MinLRTimeChange", "MaxLRTimeChange"):
+                    if _sf(v, -1.0) < 0:
+                        return None
                 if cur_type is None:
                     header[k] = v
                 else:
                     cur_data[k] = v
         else:
             _flush()
+
+    if not header and not any(sections.values()):
+        return None
 
     # Resolve active AddedBots
     added_raw = [b.strip() for b in header.get("AddedBots", "").split(";") if b.strip()]
@@ -248,8 +264,13 @@ def parse_sce_file(
             "reload_time_s": _sf(wprof.get("ReloadTime")),
         }
         if primary_target and dmg > 0 and primary_target["max_health"] > 0:
-            hits_to_kill = int(math.ceil(primary_target["max_health"] / dmg))
+            ratio = primary_target["max_health"] / dmg
+            if not math.isfinite(ratio):
+                return None
+            hits_to_kill = math.ceil(ratio)
             min_ttk_ms = max(0.0, (hits_to_kill - 1) * tbs * 1000.0)
+            if not math.isfinite(min_ttk_ms):
+                return None
 
     return {
         "name": header.get("Name") or os.path.splitext(os.path.basename(path))[0],

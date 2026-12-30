@@ -690,6 +690,7 @@ fn draw_hand_tension_card(
         let draw_right = |ui: &mut egui::Ui| {
             for sig in &tension.signals {
                 let sig_col = match sig.status {
+                    "missing" => palette::TEXT_MUTED,
                     "good" => palette::GREEN,
                     "warn" => palette::AMBER,
                     _ => palette::RED,
@@ -706,13 +707,17 @@ fn draw_hand_tension_card(
                         crate::gui::glossary::help_marker(ui, text);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_mini_pill(
-                            ui,
-                            &format!("{} · {}", sig.score, sig.value_text),
-                            sig_col,
-                        );
+                        if sig.score == 0 {
+                            render_mini_pill(ui, &sig.value_text, sig_col);
+                        } else {
+                            render_mini_pill(ui, &format!("{} · {}", sig.score, sig.value_text), sig_col);
+                        }
                     });
                 });
+                if sig.score == 0 {
+                    ui.add_space(3.0);
+                    continue;
+                }
                 let pw = ui.available_width().max(120.0);
                 let (pr, pp) = ui.allocate_painter(Vec2::new(pw, 6.0), Sense::hover());
                 pp.rect_filled(pr.rect, Rounding::same(3.0), palette::BG_CANVAS);
@@ -1160,6 +1165,27 @@ mod tests {
         // 5. 全部时间包含全部 4 局非空对局
         let all_runs = filter_rating_sessions(&sessions, RatingTimeScope::AllTime, "", "", None, today);
         assert_eq!(all_runs.len(), 4);
+    }
+
+    #[test]
+    fn w6_invalid_gain_placeholder_has_no_zero_score_in_rating_card() {
+        let mut report = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            ..Default::default()
+        };
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.time_on_target_pct = 70.;
+        report.tracking_analysis.velocity_gain_mean = f32::NAN;
+        let view = compute_local_session_insights(&report, None, "palm", UiLang::En);
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_hand_tension_card(ui, &view.tension, UiLang::En, &mut false);
+            });
+        });
+        assert!(out.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Gain — / 0.00°"
+        )));
     }
 
     #[test]

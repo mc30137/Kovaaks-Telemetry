@@ -428,3 +428,48 @@ fn a_cluster_sample_without_a_map_or_its_history_is_not_a_score() {
     assert!(aggregate::point(&scenes,3,28.,Some(&counts)).is_none());
     assert!(aggregate::point(&scenes,3,28.,None).is_some());
 }
+
+#[test]
+fn w6_tiny_histories_and_nonfinite_clicks_cannot_rate() {
+    let mut h = History::default();
+    for runs in 0..=2 {
+        let v = h.evaluate(None, HALF_LIFE_DAYS, || false).unwrap();
+        assert!(v.overall_score.is_none());
+        assert!(v.axes.iter().all(|a| a.score.is_none() && a.ci95.is_none()));
+        assert_eq!(v.axes[0].status, if runs == 0 {
+            EstimateStatus::NoData
+        } else {
+            EstimateStatus::Observation
+        });
+        add_run(&mut h, runs, 0, 80, 0);
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut report = click(80);
+        report.overall_summary.accuracy_pct = bad;
+        assert!(extract(&report).is_empty());
+    }
+}
+
+#[test]
+fn w6_equal_mass_days_keep_the_midpoint_in_shared_date_bootstrap() {
+    let base = extract(&click(50))[0];
+    let shifted = |sign: f64| features::Sample {
+        values: base.values.map(|v| v.map(|x| x + sign * 0.15)),
+        ..base
+    };
+    let scene = |name, count| Scene {
+        name, axis: StaticClick, mask: base.mask(),
+        history: (-4..0).map(|d| (d, vec![base; 3])).collect(),
+        current: (0..6).map(|d| {
+            let mut runs = vec![shifted(-1.); count];
+            runs.extend(vec![shifted(1.); count]);
+            (d, runs)
+        }).collect(),
+    };
+    let large = scene("large", 10_000);
+    let p = aggregate::point(&[large], 5, HALF_LIFE_DAYS, None).unwrap();
+    assert!((p.score - 50.).abs() < 1e-10, "{}", p.score);
+    let scenes = [scene("a", 50), scene("b", 50)];
+    let (lo, hi) = confidence::interval(&scenes, 5, HALF_LIFE_DAYS, &|| false).unwrap().unwrap();
+    assert!((lo - 50.).abs() < 1e-10 && (hi - 50.).abs() < 1e-10);
+}

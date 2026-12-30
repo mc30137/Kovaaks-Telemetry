@@ -35,7 +35,7 @@ pub fn evaluate_tracking_rules(
 
     check_velocity_bias(ta, baseline, config, findings, abstentions);
     check_reacquisition_and_reversals(ta, baseline, config, findings, abstentions);
-    check_edge_hugging(ta, baseline, config, findings, abstentions);
+    check_edge_hugging(ta, baseline, findings, abstentions);
     check_tracking_strength(ta, baseline, findings);
 }
 
@@ -47,12 +47,19 @@ fn check_velocity_bias(
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    let gain = ta.velocity_gain_mean as f64;
-    if !gain.is_finite() || gain <= 0.05 {
-        return;
-    }
+    let Some(gain) = baseline.current.velocity_gain_mean else { return };
 
     if ta.exits_by_position && ta.exit_count >= config.tracking_min_exit_count {
+        if !super::gate::valid_exit_shares(ta) {
+            abstentions.push(AbstentionNotice {
+                topic: "tracking_velocity_bias".into(),
+                reason: BilingualText::new(
+                    "位置脱靶占比无效，无法核对跟枪速度偏差。",
+                    "Invalid positional exit shares prevent checking tracking velocity bias.",
+                ),
+            });
+            return;
+        }
         let lead = ta.leading_exit_pct as f64;
         let lag = ta.lagging_exit_pct as f64;
         if gain >= 1.10 && lead >= 58.0 {
@@ -185,7 +192,8 @@ fn check_velocity_bias(
     } else {
         // 旧版报告缺失 exits_by_position：严禁读取旧 leading/lagging，仅在强偏离且 IQR 不跨对侧时降级推断
         let iqr_ok = match ta.velocity_gain_p25_p75 {
-            Some([p25, p75]) => (gain >= 1.15 && p25 >= 0.98) || (gain <= 0.85 && p75 <= 1.02),
+            Some([p25, p75]) => p25.is_finite() && p75.is_finite() && p25 <= p75
+                && ((gain >= 1.15 && p25 >= 0.98) || (gain <= 0.85 && p75 <= 1.02)),
             None => gain >= 1.15 || gain <= 0.85,
         };
         if iqr_ok && (gain >= 1.15 || gain <= 0.85) {
@@ -210,11 +218,11 @@ fn check_velocity_bias(
                 ),
                 observation: BilingualText::new(
                     format!(
-                        "稳态速度增益均值 {:.2}（{} 1.0）。本报告为旧版格式，未包含按位置判定的脱靶方位。",
+                        "稳态速度增益均值 {:.2}（{} 1.0）。有效位置脱靶样本不足，无法直接核对。",
                         gain, if fast { "高于" } else { "低于" }
                     ),
                     format!(
-                        "Mean velocity gain was {:.2} ({} 1.0). Legacy report lacks position-based exit directions.",
+                        "Mean velocity gain was {:.2} ({} 1.0). Too few valid positional exits for direct verification.",
                         gain, if fast { "above" } else { "below" }
                     ),
                 ),
@@ -271,8 +279,7 @@ fn check_reacquisition_and_reversals(
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    if ta.reacquisition_count >= config.tracking_min_reacq_count && ta.avg_reacquisition_ms > 0.0 {
-        let cur = ta.avg_reacquisition_ms as f64;
+    if let Some(cur) = baseline.current.avg_reacquisition_ms {
         let base = baseline.metric_median(&baseline.reacquisition_ms);
         let slow = match base {
             Some(b) if baseline.baseline_ready => cur - b >= 40.0,
@@ -324,16 +331,13 @@ fn check_reacquisition_and_reversals(
         abstentions.push(AbstentionNotice {
             topic: "tracking_reacquisition".to_string(),
             reason: BilingualText::new(
-                "稳定回靶次数不足，暂不评价重捕效率。",
-                "Too few stable reacquisitions to evaluate recovery speed.",
+                "稳定回靶样本不足或耗时无效，暂不评价重捕效率。",
+                "Insufficient stable reacquisitions or invalid recovery time.",
             ),
         });
     }
 
-    if ta.reversal_count >= config.tracking_min_reversal_count
-        && ta.reversal_reaction_latency_ms_avg > 0.0
-    {
-        let cur = ta.reversal_reaction_latency_ms_avg as f64;
+    if let Some(cur) = baseline.current.reversal_latency_ms {
         let base = baseline.metric_median(&baseline.reversal_latencies_ms);
         if let Some(b) = base.filter(|_| baseline.baseline_ready) {
             if cur - b >= 25.0 {
@@ -389,6 +393,7 @@ fn check_reacquisition_and_reversals(
 
     if ta.directional_reacquisition_count >= config.tracking_min_reacq_count
         && ta.recovery_overshoot_count >= 3
+        && ta.recovery_overshoot_count <= ta.directional_reacquisition_count
         && (ta.recovery_overshoot_count as f32 / ta.directional_reacquisition_count as f32) >= 0.35
     {
         let ratio = 100.0 * ta.recovery_overshoot_count as f64 / ta.directional_reacquisition_count as f64;
@@ -437,14 +442,18 @@ fn check_reacquisition_and_reversals(
         });
     }
 
-    if ta.steady_tracking_sec >= config.tracking_min_steady_sec && ta.unprompted_reversal_count >= 3 {
+    if ta.steady_tracking_sec.is_finite() && ta.steady_tracking_sec > 0.0
+        && ta.steady_tracking_sec >= config.tracking_min_steady_sec && ta.unprompted_reversal_count >= 3
+        && ta.unprompted_reversal_off_target_ms.is_finite()
+    {
         let rate_min = ta.unprompted_reversal_count as f64 * 60.0 / ta.steady_tracking_sec as f64;
         if rate_min >= 5.0 {
-            let ranges: Vec<TimeRangeSec> = ta
-                .unprompted_reversal_timestamps_ms
-                .iter()
+            let mut times: Vec<_> = ta.unprompted_reversal_timestamps_ms.iter().copied()
+                .filter(|ms| ms.is_finite() && *ms >= 0.0).collect();
+            times.sort_by(f32::total_cmp);
+            let ranges: Vec<TimeRangeSec> = times.into_iter()
                 .take(3)
-                .map(|&ms| TimeRangeSec {
+                .map(|ms| TimeRangeSec {
                     start_sec: (ms as f64 / 1000.0 - 0.5).max(0.0),
                     end_sec: ms as f64 / 1000.0 + 0.5,
                 })
@@ -508,12 +517,10 @@ fn check_reacquisition_and_reversals(
 fn check_edge_hugging(
     ta: &crate::types::TrackingAnalysis,
     baseline: &HistoryBaseline,
-    config: &DiagnosisConfig,
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    let on_sum = ta.core_tracking_pct + ta.edge_tracking_pct;
-    if ta.observed_ms < config.tracking_min_observed_ms || on_sum < 15.0 {
+    let Some(core_share) = baseline.current.core_share_pct else {
         abstentions.push(AbstentionNotice {
             topic: "tracking_core_edge".to_string(),
             reason: BilingualText::new(
@@ -522,8 +529,7 @@ fn check_edge_hugging(
             ),
         });
         return;
-    }
-    let core_share = 100.0 * ta.core_tracking_pct as f64 / on_sum as f64;
+    };
     let base_share = baseline.metric_median(&baseline.core_shares);
     let edge_issue = match base_share {
         Some(b) if baseline.baseline_ready => b - core_share >= 8.0,
@@ -586,6 +592,9 @@ fn check_tracking_strength(
 ) {
     let tot = ta.time_on_target_pct as f64;
     let streak = ta.max_on_target_streak_ms as f64;
+    if !(0.0..=100.0).contains(&tot) || !streak.is_finite() || streak < 0.0 {
+        return;
+    }
     if let (Some(base_tot), Some(base_streak)) = (
         baseline.metric_median(&baseline.tracking_tots).filter(|_| baseline.baseline_ready),
         baseline.metric_median(&baseline.max_streaks_ms).filter(|_| baseline.baseline_ready),

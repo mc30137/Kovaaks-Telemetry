@@ -35,6 +35,7 @@ pub(crate) enum FocusYAxisHint {
 pub(crate) struct TensionSignalItem {
     pub key: &'static str,
     pub name: &'static str,
+    /// 有效分项的下限大于零。0 仅表示缺测，不参与周期均分或分数展示。
     pub score: u8,
     pub value_text: String,
     pub status: &'static str,
@@ -1233,15 +1234,15 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         .as_ref()
         .filter(|g| !g.estimated)
     {
-        let outer: u32 = g
+        let outer: u64 = g
             .cells
             .iter()
             .enumerate()
             .filter(|(i, _)| !matches!(*i, 6..=8))
-            .map(|(_, c)| c.shots)
+            .map(|(_, c)| u64::from(c.shots))
             .sum();
         let delta = g.peripheral_ttfm_ms - g.center_ttfm_ms;
-        if g.cells.get(7).is_some_and(|c| c.shots >= 5) && outer >= 5 && delta >= 40.0 {
+        if g.cells.get(7).is_some_and(|c| c.shots >= 5) && outer >= 5 && delta.is_finite() && delta >= 40.0 {
             add_sev(
                 tr(
                     lang,
@@ -1342,7 +1343,9 @@ fn pick_example_shots_for_dimension(
 }
 
 fn status_of(score: u8) -> &'static str {
-    if score <= 38 {
+    if score == 0 {
+        "missing"
+    } else if score <= 38 {
         "good"
     } else if score <= 64 {
         "warn"
@@ -1579,6 +1582,66 @@ mod tests {
 
         let ins_en = compute_local_session_insights(&rep, None, "fingertip", UiLang::En);
         assert_ne!(ins_en.mode_label, ins_zh.mode_label);
+    }
+
+    #[test]
+    fn w6_large_fov_counts_do_not_overflow_or_create_nonfinite_advice() {
+        let mut r = sample_click_report();
+        r.accuracy_heatmap.fov_zone_grid = Some(FovZoneHeatmapGrid {
+            cells: vec![FovZoneCell { shots: u32::MAX, ..Default::default() }; 15],
+            peripheral_ttfm_ms: 80.,
+            ..Default::default()
+        });
+        let edge = |r: &AiCoachSessionReport| measured_issues(r, UiLang::En).iter()
+            .any(|(issue, _)| issue.title.contains("edge of vision"));
+        assert!(edge(&r));
+        r.accuracy_heatmap.fov_zone_grid.as_mut().unwrap().peripheral_ttfm_ms = f32::INFINITY;
+        assert!(!edge(&r));
+    }
+
+    #[test]
+    fn w6_invalid_gain_is_missing_in_both_dimensions_and_hand_signals() {
+        let mut r = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                time_on_target_pct: 70.,
+                steady_state_rmse_deg: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rate = |report: &AiCoachSessionReport| {
+            compute_local_session_insights(report, None, "palm", UiLang::En)
+        };
+        let missing = rate(&r);
+        for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            r.tracking_analysis.velocity_gain_mean = gain;
+            let view = rate(&r);
+            assert!(!view.dimensions.iter().any(|d| d.key == "micro_or_gain"));
+            let brake = view.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+            assert_eq!(brake.value_text, "Gain — / 0.50°");
+            assert_eq!((brake.score, brake.status), (0, "missing"));
+            assert_eq!(view.tension.index, missing.tension.index);
+            let html = crate::gui::html_report::generate_standalone_html_report(&r, &view, UiLang::En);
+            assert!(html.contains("<strong>—</strong><small>Gain — / 0.50°</small>"));
+        }
+        // A measured zero has quartiles and must still count in a mixed period.
+        r.tracking_analysis.velocity_gain_mean = 0.;
+        r.tracking_analysis.velocity_gain_p25_p75 = Some([0., 0.]);
+        let measured = rate(&r);
+        let brake = measured.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+        assert_eq!(brake.value_text, "Gain 0.00 / 0.50°");
+        assert!(brake.score > 0);
+        let period = aggregate_period_insights(&[&missing, &measured], UiLang::En).unwrap();
+        let avg = period.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+        assert_eq!(avg.score, brake.score);
+
+        r.tracking_analysis.steady_state_rmse_deg = f32::INFINITY;
+        let invalid_rmse = rate(&r);
+        let brake = invalid_rmse.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+        assert_eq!(brake.value_text, "Gain 0.00 / —");
+        assert_eq!(brake.status, "missing");
     }
 
     #[test]

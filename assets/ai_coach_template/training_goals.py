@@ -8,7 +8,7 @@ import sys
 import time
 import uuid
 
-from coach_document_io import _coach_state_write_lock, _stage_json
+from coach_document_io import _coach_state_write_lock, _stage_json, read_json
 
 FILE = "state/training_goals.json"
 MAX_ACTIVE = 32
@@ -205,14 +205,19 @@ def _validate_ledger(ledger):
 
 def _path(workspace):
     root = Path(workspace).expanduser().resolve()
-    if not (root / "state/coach_state.json").is_file():
+    marker = root / "state/coach_state.json"
+    path = root / FILE
+    if marker.resolve() != marker or path.resolve() != path or path.is_symlink():
+        raise ValueError("Redirected AI Coach state path")
+    if not marker.is_file():
         raise ValueError("AI Coach workspace not initialized. Open Settings and initialize the actual workspace first.")
-    return root / FILE
+    return path
 
 
 def _read(path):
     try:
-        store = json.loads(path.read_text(encoding="utf-8-sig"))
+        with path.open(encoding="utf-8-sig") as stream:
+            store = read_json(stream)
     except FileNotFoundError:
         store = {"schema_version": 1, "goals": []}
     return _validate_ledger(store)
@@ -326,7 +331,8 @@ def main(argv=None):
         elif args.command == "query":
             result = query(args.workspace, args.id, args.history, args.limit, args.offset)
         elif args.command in ("create", "modify"):
-            definition = json.loads(args.file.read_text(encoding="utf-8-sig"))
+            with args.file.open(encoding="utf-8-sig") as stream:
+                definition = read_json(stream)
             result = create(args.workspace, definition) if args.command == "create" else modify(args.workspace, args.id, args.revision, definition)
         else:
             result = manage(args.workspace, args.id, args.revision, args.command)

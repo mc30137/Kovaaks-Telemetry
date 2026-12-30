@@ -1139,18 +1139,88 @@ pub fn sync_hardware_profile_to_ai_coach(
         .map_err(|e| format!("写入 player_profile.md 失败: {e}"))
 }
 
+fn backup_corrupt_settings_if_needed(path: &Path) -> Result<(), String> {
+    let existing = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "读取现有配置文件失败，已停止覆盖 ({}): {}",
+                path.display(),
+                err
+            ));
+        }
+    };
+    let trimmed = existing.trim_start_matches('\u{feff}');
+    if serde_json::from_str::<AppSettings>(trimmed).is_ok() {
+        return Ok(());
+    }
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(SETTINGS_FILE_NAME);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut seq = 0u32;
+    loop {
+        let bak_name = if seq == 0 {
+            format!("{}.corrupt.{}.bak", base_name, epoch_ms)
+        } else {
+            format!("{}.corrupt.{}.{}.bak", base_name, epoch_ms, seq)
+        };
+        let bak_path = parent.join(bak_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&bak_path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(existing.as_bytes()).map_err(|e| {
+                    format!("备份损坏配置文件失败 ({}): {}", bak_path.display(), e)
+                })?;
+                file.sync_all().map_err(|e| {
+                    format!("刷盘损坏配置文件备份失败 ({}): {}", bak_path.display(), e)
+                })?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                seq = seq.saturating_add(1);
+                if seq > 1000 {
+                    return Err(format!(
+                        "备份损坏配置文件失败，重试次数过多 ({})",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "创建损坏配置文件备份失败 ({}): {}",
+                    bak_path.display(),
+                    err
+                ));
+            }
+        }
+    }
+}
+
 /// 从 `data_root/telemetry_settings.json` 读取配置（缺失或格式异常时安全回退默认值）
 pub fn load_app_settings(data_root: &Path) -> AppSettings {
     let path = data_root.join(SETTINGS_FILE_NAME);
     let Ok(raw) = fs::read_to_string(&path) else {
         return AppSettings::default();
     };
-    serde_json::from_str::<AppSettings>(&raw).unwrap_or_default()
+    serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
 }
 
 /// 将配置原子保存为格式化 JSON 至 `data_root/telemetry_settings.json`
+/// 若现有文件已损坏或无法解析为有效配置，先保留 `.corrupt.<epoch_ms>.bak` 备份再覆盖。
 pub fn save_app_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
     let path = data_root.join(SETTINGS_FILE_NAME);
+    backup_corrupt_settings_if_needed(&path)?;
     let json =
         serde_json::to_string_pretty(settings).map_err(|e| format!("序列化配置失败: {}", e))?;
     crate::temp_util::write_bytes_atomic(&path, json.as_bytes())
@@ -1772,6 +1842,63 @@ mod tests {
         save_app_settings(&root, &s).unwrap();
         let loaded = load_app_settings(&root);
         assert_eq!(loaded.ai_coach_badge_seen_ms, 1_795_891_200_000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w6_corrupt_settings_backed_up_before_overwrite_and_bom_supported() {
+        let root = temp_dir_for_test("w6_corrupt_bom");
+        let path = root.join(SETTINGS_FILE_NAME);
+
+        // 1. UTF-8 BOM 前缀的有效配置应无损读取，且保存时不产生多余 .bak。
+        let bom_json = "\u{feff}{\"ui_lang\":\"en\",\"mouse_dpi\":1600,\"daily_goal_runs\":42}";
+        fs::write(&path, bom_json).unwrap();
+        let loaded = load_app_settings(&root);
+        assert_eq!(loaded.ui_lang, "en");
+        assert_eq!(loaded.mouse_dpi, 1600);
+        assert_eq!(loaded.daily_goal_runs, 42);
+        save_app_settings(&root, &loaded).unwrap();
+        let baks_after_bom: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(baks_after_bom.is_empty(), "valid BOM settings must not be backed up as corrupt");
+
+        // 2. 损坏/截断配置读取回退默认值，下次保存前必须完整备份原件。
+        let corrupt = r#"{"ui_lang":"en","mouse_dpi":"#;
+        fs::write(&path, corrupt).unwrap();
+        assert_eq!(load_app_settings(&root), AppSettings::default());
+        let next = AppSettings {
+            ui_lang: "zh".to_string(),
+            mouse_dpi: 800,
+            ..Default::default()
+        };
+        save_app_settings(&root, &next).unwrap();
+        let baks: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(baks.len(), 1, "corrupt settings must be backed up exactly once");
+        assert_eq!(fs::read_to_string(baks[0].path()).unwrap(), corrupt);
+        assert_eq!(load_app_settings(&root), next);
+
+        // 3. 修复后再次保存不应新增备份。
+        save_app_settings(&root, &next).unwrap();
+        let baks_again: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(baks_again.len(), 1);
+
+        // 4. 非有限浮点字段解析不 panic 且归一化回退默认值。
+        assert_eq!(effective_ui_font_scale(&AppSettings { ui_font_scale: f32::INFINITY, ..Default::default() }), DEFAULT_UI_FONT_SCALE);
+        assert_eq!(normalize_f1_roll_secs(f32::NEG_INFINITY), DEFAULT_F1_ROLL_SECS);
+        assert_eq!(normalize_f1_hold_secs(f32::INFINITY), DEFAULT_F1_HOLD_SECS);
+        assert!(resolve_effective_sensitivity_meta(&AppSettings { horizontal_sens: f32::NAN, fov_deg: f32::INFINITY, ..Default::default() }, None).is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

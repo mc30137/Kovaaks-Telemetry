@@ -39,14 +39,15 @@ use crate::gui::history_shell::{
 };
 use crate::gui::onboarding::{render_onboarding_modal, OnboardingAction, OnboardingState};
 use crate::gui::official_history::{
-    compute_dual_pb, merge_history_rows, HistoryRunRow, OfficialHistoryManager, RunId,
+    compute_dual_pb, merge_history_rows, merge_with_replays, telemetry_rows_unchanged,
+    HistoryRunRow, OfficialHistoryManager, RunId,
 };
 use crate::gui::data::{
     collect_available_dates, filter_same_scenario_entries,
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
     is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
     kpi_metric_mode, load_and_aggregate_same_scenario,
-    normalize_scenario_key, opening_baseline_compensation, SessionScanCache,
+    normalize_scenario_key, opening_baseline_compensation, scenario_key_matches, SessionScanCache,
     ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     SessionSummaryEntry,
 };
@@ -403,6 +404,8 @@ pub struct KovaaksCoachApp {
     official_history: OfficialHistoryManager,
     history_shell: HistoryShellState,
     history_rows: Vec<HistoryRunRow>,
+    // 只有无官方输入的行可直接与会话摘要逐项核对，记录当时的混排开关和本地日。
+    telemetry_only_snapshot: Option<(bool, i64)>,
     sector_bests: std::collections::HashMap<RunId, super::sector_best::RunHighlights>,
     score_sectors: std::collections::HashMap<RunId, super::score_sectors::Selection>,
     score_review: super::score_sectors::Cache,
@@ -858,6 +861,7 @@ impl KovaaksCoachApp {
                 ..HistoryShellState::default()
             },
             history_rows: Vec::new(),
+            telemetry_only_snapshot: None,
             sector_bests: Default::default(),
             score_sectors: Default::default(),
             score_review: Default::default(),
@@ -1523,7 +1527,9 @@ impl KovaaksCoachApp {
     }
 
     fn refresh_sessions(&mut self) {
-        self.session_scan_cache.refresh(&self.sessions_dir, &self.data_save_dir, &mut self.sessions);
+        let mut replays = self.session_scan_cache.refresh(
+            &self.sessions_dir, &self.data_save_dir, &mut self.sessions,
+        );
         self.sessions_refresh_seq = self.sessions_refresh_seq.wrapping_add(1);
         let new_sig = self.session_scan_cache.signature(&self.sessions);
         let current_changed = self
@@ -1534,14 +1540,24 @@ impl KovaaksCoachApp {
             // 已核对选中局的完整内容，reconcile_history_selection 无需再读一遍。
             self.loaded_session_refresh_seq = self.sessions_refresh_seq;
         }
-        if new_sig != self.sessions_index_signature || current_changed || self.sessions_index_gen == 0
-        {
+        let changed = new_sig != self.sessions_index_signature || current_changed || self.sessions_index_gen == 0;
+        if changed {
             self.sessions_index_signature = new_sig;
             self.sessions_index_gen = self.sessions_index_gen.wrapping_add(1).max(1);
         }
         self.aggregated_cache_key = None;
         self.coach_export_page.reload_state(&self.data_save_dir);
-        self.rebuild_history_rows();
+        let include = self.settings.include_official_history;
+        if !changed
+            && (!include || self.official_history.records.is_empty())
+            && self.telemetry_only_snapshot == Some((include, today_days_local()))
+            && telemetry_rows_unchanged(&self.history_rows, &self.sessions, &mut replays)
+        {
+            self.history_shell.reset_index_views();
+            self.finish_history_refresh();
+        } else {
+            self.rebuild_history_with_snapshot(Some(replays));
+        }
         self.trigger_official_scan();
     }
 
@@ -1568,20 +1584,37 @@ impl KovaaksCoachApp {
     }
 
     fn rebuild_history_rows(&mut self) {
+        self.rebuild_history_with_snapshot(None);
+    }
+
+    fn rebuild_history_with_snapshot(&mut self, replays: Option<super::data::ReplaySnapshot>) {
         let official: &[crate::gui::official_history::OfficialRunRecord] =
             if self.settings.include_official_history {
                 &self.official_history.records
             } else {
                 &[]
             };
-        self.history_rows = merge_history_rows(&self.sessions, official);
+        self.history_rows = match replays {
+            Some(snapshot) => merge_with_replays(&self.sessions, official, snapshot),
+            None => merge_history_rows(&self.sessions, official),
+        };
         self.history_shell.rebuild_index(&self.history_rows);
-        self.score_review = Default::default();
         (self.sector_bests, self.score_sectors) =
             super::sector_best::for_history(&self.history_rows, &self.sessions, official);
         // 概览页只读官方活跃统计与历史列表共用同一份去重结果，天然不会重复计数
-        self.overview_state.official_activity =
-            OfficialActivitySummary::from_rows(&self.history_rows, today_days_local());
+        let today = today_days_local();
+        self.telemetry_only_snapshot = official.is_empty()
+            .then_some((self.settings.include_official_history, today));
+        self.overview_state.official_activity = if official.is_empty() {
+            None
+        } else {
+            OfficialActivitySummary::from_rows(&self.history_rows, today)
+        };
+        self.finish_history_refresh();
+    }
+
+    fn finish_history_refresh(&mut self) {
+        self.score_review = Default::default();
         if self.history_shell.active_scenario_key.is_none() {
             if let Some(first) = self.history_rows.first() {
                 self.history_shell.active_scenario_key = Some(first.scenario_key.clone());
@@ -1615,7 +1648,7 @@ impl KovaaksCoachApp {
             return;
         }
         if let Some(id) = self.history_shell.selected_run_id.clone() {
-            if let Some(row) = self.history_rows.iter().find(|r| r.id == id) {
+            if let Some(row) = self.history_shell.index.find(&self.history_rows, &id) {
                 self.history_shell.active_scenario_key = Some(row.scenario_key.clone());
                 let needs_load = match &id {
                     RunId::Telemetry(p) => {
@@ -1994,13 +2027,6 @@ impl KovaaksCoachApp {
         };
         let scen = &cur.session_meta.scenario_name;
         let scen_key = normalize_scenario_key(scen);
-        let anchor_ms = self
-            .sessions
-            .iter()
-            .filter(|s| normalize_scenario_key(&s.scenario_name) == scen_key)
-            .map(|s| s.epoch_ms)
-            .max()
-            .unwrap_or(0);
         let latest_all = self.sessions.first().map(|s| s.epoch_ms).unwrap_or(0);
         let cache_key = format!(
             "{}|{:?}|{}|{}|{}|{}",
@@ -2015,6 +2041,15 @@ impl KovaaksCoachApp {
             return;
         }
 
+        // 只有相对时间范围需要锚点；仍取所有同名记录的最大值（包括空局）。
+        let anchor_ms = match self.time_scope {
+            ScenarioTimeScope::AllTime | ScenarioTimeScope::CustomDateRange => 0,
+            _ => self.sessions.iter()
+                .filter(|s| scenario_key_matches(&s.scenario_name, &scen_key))
+                .map(|s| s.epoch_ms)
+                .max()
+                .unwrap_or(0),
+        };
         let matched = filter_same_scenario_entries(
             &self.sessions,
             scen,
@@ -2033,13 +2068,7 @@ impl KovaaksCoachApp {
         // 把侧车回填出的连击峰值写回 `sessions` 内存缓存：实现「单次懒回填、终身复用」，
         // 否则每次切换 1D/7D/30D/AllTime 都会重复解析同一份 `.replay.json`，
         // 且左侧历史列表与「历史进化」折线在用户点开该局之前一直显示 `—`。
-        for (path, streak) in backfilled {
-            if let Some(orig) = self.sessions.iter_mut().find(|s| s.path == path) {
-                if orig.max_on_target_streak_ms <= 0.0 {
-                    orig.max_on_target_streak_ms = streak;
-                }
-            }
-        }
+        crate::gui::data::apply_aggregate_streaks(&mut self.sessions, backfilled);
         self.aggregated_cache_key = Some(cache_key);
     }
 

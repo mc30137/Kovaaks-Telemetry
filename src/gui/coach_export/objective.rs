@@ -1194,28 +1194,40 @@ pub(super) fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
     out
 }
 
+// Only DTO fields may cross the export boundary. Preserve the original numeric
+// precision and do not turn missing legacy measurements into serde defaults.
+fn retain_recorded_fields(typed: &mut Value, raw: &Value) {
+    match (typed, raw) {
+        (Value::Object(fields), Value::Object(source)) => {
+            fields.retain(|key, child| {
+                let Some(original) = source.get(key) else { return false };
+                retain_recorded_fields(child, original);
+                true
+            });
+        }
+        (Value::Array(items), Value::Array(source)) => {
+            for (child, original) in items.iter_mut().zip(source) {
+                retain_recorded_fields(child, original);
+            }
+        }
+        (Value::Number(n), Value::Number(original)) => *n = original.clone(),
+        _ => {}
+    }
+}
+
 /// 按选定回放档位生成严格客观的单局 JSON `Value`（本地 Agent 瘦身导出与网页端 `CombinedJson` 共享同一口径）
 pub(super) fn build_tiered_objective_json_value(
-    entry: &SessionSummaryEntry,
     raw_str: &str,
-    parsed_report: Option<&AiCoachSessionReport>,
+    mut report: AiCoachSessionReport,
     replay_loaded: Option<&(SessionReplayData, ReplaySequence)>,
     tier: AiReplayDetailTier,
     lang: UiLang,
-) -> Value {
-    let mut val = serde_json::from_str::<Value>(raw_str).unwrap_or_else(|_| {
-        serde_json::json!({
-            "session_meta": {
-                "scenario_name": entry.scenario_name,
-                "timestamp_utc": entry.timestamp_utc,
-                "duration_sec": entry.duration_sec,
-            },
-            "accuracy_pct": entry.accuracy_pct,
-            "official_score": entry.official_score,
-            "kills_total": entry.kills_total,
-            "source_file": entry.file_name,
-        })
-    });
+) -> Result<Value, String> {
+    // Events are omitted or encoded as CSV. Avoid building a second full event tree.
+    let shots = std::mem::take(&mut report.shot_events);
+    let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    report.shot_events = shots;
+    retain_recorded_fields(&mut val, &serde_json::from_str(raw_str).map_err(|e| e.to_string())?);
     strip_subjective_fields_from_json_value(&mut val);
 
     if let Value::Object(ref mut map) = val {
@@ -1227,10 +1239,8 @@ pub(super) fn build_tiered_objective_json_value(
             Value::String(tier.short_tag().to_string()),
         );
         // 旧报告需要在删去逐发证据前完成判型，保证三档本地简报口径相同。
-        let is_beam = parsed_report.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
-        if parsed_report.is_some() {
-            map.insert("is_beam_tracking_session".to_string(), Value::Bool(is_beam));
-        }
+        let is_beam = kpi_metric_mode(&report) != KpiMetricMode::Click;
+        map.insert("is_beam_tracking_session".to_string(), Value::Bool(is_beam));
         if is_beam {
             // 历史版本的逐 tick 事件不是点击，不能再包装成逐发样本。
             map.insert("shot_events".to_string(), Value::Array(Vec::new()));
@@ -1251,21 +1261,19 @@ pub(super) fn build_tiered_objective_json_value(
             }
             AiReplayDetailTier::Tier2KeyReplay | AiReplayDetailTier::Tier3FullTrajectory => {
                 // 二档/三档：将冗长重复键名的 shot_events JSON 对象数组替换为紧凑 CSV 表 + 预投影回放摘要
-                if let Some(rep) = parsed_report {
-                    if !is_beam && !rep.shot_events.is_empty() {
-                        map.remove("shot_events");
-                        map.insert(
-                            "shot_events_compact_csv".to_string(),
-                            Value::String(format_compact_shot_events_block(rep, lang)),
-                        );
-                    }
+                if !is_beam && !report.shot_events.is_empty() {
+                    map.remove("shot_events");
+                    map.insert(
+                        "shot_events_compact_csv".to_string(),
+                        Value::String(format_compact_shot_events_block(&report, lang)),
+                    );
                 }
                 if let Some((_, seq)) = replay_loaded {
                     map.insert(
                         "replay_ai_digest".to_string(),
                         Value::String(format_replay_digest_for_ai(
                             seq,
-                            parsed_report,
+                            Some(&report),
                             tier,
                             lang,
                         )),
@@ -1283,5 +1291,5 @@ pub(super) fn build_tiered_objective_json_value(
             }
         }
     }
-    val
+    Ok(val)
 }

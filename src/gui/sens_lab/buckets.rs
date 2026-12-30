@@ -152,9 +152,9 @@ pub(super) fn extract_sens_run_from_report(
         let da = &report.directional_anisotropy_8way;
         let sectors = [&da.e, &da.ne, &da.n, &da.nw, &da.w, &da.sw, &da.s, &da.se];
         for (i, sec) in sectors.iter().enumerate() {
-            if sec.count > 0 {
+            if sec.count > 0 && (0.0..=100.0).contains(&sec.acc_pct) {
                 octant_counts[i] = sec.count;
-                octant_hits[i] = sec.count as f32 * (sec.acc_pct.clamp(0.0, 100.0) / 100.0);
+                octant_hits[i] = sec.count as f32 * (sec.acc_pct / 100.0);
             }
         }
     }

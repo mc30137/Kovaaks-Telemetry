@@ -12,29 +12,57 @@ use super::confidence::{SensEstimateStatus, SensRecommendation};
 
 #[derive(Clone, Copy)]
 pub(super) struct Calibration {
-    east: f32, west: f32, n: u32,
-    horizontal: f32, vertical: f32, paired: u32,
+    east: f64, west: f64, n: u64,
+    horizontal: f64, vertical: f64, paired: usize,
 }
 
 pub(super) fn summarize_calibration(runs: &[&CachedSensRun]) -> Calibration {
-    let (mut east, mut west, mut n) = (0.0, 0.0, 0u32);
-    let (mut horizontal, mut vertical, mut paired) = (0.0, 0.0, 0u32);
+    let (mut east, mut west, mut n) = (0.0, 0.0, 0u64);
+    let (mut horizontal, mut vertical, mut paired) = (0.0, 0.0, 0usize);
     for s in runs
         .iter()
         .filter(|r| !r.mid_run_changed)
         .filter_map(|r| r.calibration.as_ref())
     {
         let count = s.sensor_angle_sample_count;
-        east += s.sensor_angle_east_median_deg * count as f32;
-        west += s.sensor_angle_west_median_deg * count as f32;
-        n += count;
-        if s.empirical_cm_per_360 > 0.0 && s.empirical_pitch_cm_per_360 > 0.0 {
-            horizontal += s.empirical_cm_per_360;
-            vertical += s.empirical_pitch_cm_per_360;
+        let e = s.sensor_angle_east_median_deg;
+        let w = s.sensor_angle_west_median_deg;
+        if e.is_finite() && w.is_finite() {
+            east += f64::from(e) * f64::from(count);
+            west += f64::from(w) * f64::from(count);
+            n += u64::from(count);
+        }
+        let x = s.empirical_cm_per_360;
+        let y = s.empirical_pitch_cm_per_360;
+        if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 {
+            horizontal += f64::from(x);
+            vertical += f64::from(y);
             paired += 1;
         }
     }
     Calibration { east, west, n, horizontal, vertical, paired }
+}
+
+#[test]
+fn w6_calibration_keeps_large_counts_and_excludes_invalid_pairs() {
+    let mut run = CachedSensRun {
+        calibration: Some(crate::types::SensitivityMeta {
+            sensor_angle_sample_count: u32::MAX,
+            sensor_angle_east_median_deg: 2.,
+            sensor_angle_west_median_deg: 1.,
+            empirical_cm_per_360: 40.,
+            empirical_pitch_cm_per_360: 40.,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let c = summarize_calibration(&[&run, &run]);
+    assert_eq!(c.n, 2 * u64::from(u32::MAX));
+    let s = run.calibration.as_mut().unwrap();
+    s.sensor_angle_east_median_deg = f32::NAN;
+    s.empirical_pitch_cm_per_360 = f32::INFINITY;
+    let c = summarize_calibration(&[&run]);
+    assert_eq!((c.n, c.paired), (0, 0));
 }
 
 pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, summary: Calibration) {
@@ -82,8 +110,8 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, summary
                         .color(palette::TEXT_PRIMARY),
                 );
                 if n > 0 {
-                    let east = east / n as f32;
-                    let west = west / n as f32;
+                    let east = east / n as f64;
+                    let west = west / n as f64;
                     let bias = (east + west) * 0.5;
                     let w = ui.available_width().min(260.0);
                     let (rect, _) =
@@ -102,7 +130,7 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, summary
                         let rad = angle.to_radians();
                         ui.painter().arrow(
                             mid,
-                            Vec2::new(rad.cos(), -rad.sin()) * sign * (w * 0.45).min(56.0),
+                            Vec2::new(rad.cos() as f32, -rad.sin() as f32) * sign * (w * 0.45).min(56.0),
                             Stroke::new(2.5, color),
                         );
                     }
@@ -218,8 +246,8 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, summary
                         .color(palette::TEXT_PRIMARY),
                 );
                 if paired > 0 {
-                    let x_cm = horizontal / paired as f32;
-                    let y_cm = vertical / paired as f32;
+                    let x_cm = horizontal / paired as f64;
+                    let y_cm = vertical / paired as f64;
                     let ratio = x_cm / y_cm;
                     ui.label(
                         RichText::new(match lang {

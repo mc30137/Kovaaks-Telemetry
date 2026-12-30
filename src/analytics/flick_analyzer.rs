@@ -35,7 +35,9 @@ fn classify_timing(
         let f = &frames[i];
         let b = active_bots(f)
             .iter()
-            .find(|b| b.actor_id == shot.projection.actor_id && b.health > 0.0)?;
+            .find(|b| {
+                b.actor_id == shot.projection.actor_id && b.health.is_finite() && b.health > 0.0
+            })?;
         crate::math::projection_3d::project_aim_onto_bot(f.cam_pos, f.cam_rot, b).map(|p| {
             if p.angle_to_center_deg < 90.0 {
                 p.r_norm
@@ -47,7 +49,7 @@ fn classify_timing(
     let mut observed = false;
     for i in k + 1..next.min(frames.len()).min(k + 31) {
         let dt = frames[i].timestamp_ms - frames[k].timestamp_ms;
-        if !(0.0..=60.0).contains(&dt) {
+        if frames[i].capture_gap || !(0.0..=60.0).contains(&dt) {
             break;
         }
         let Some(r) = radius(i) else { break };
@@ -164,7 +166,23 @@ pub fn analyze_flicks(
     let mut breakdown = crate::types::MissTimingBreakdown::default();
     let (mut early, mut late) = (0u32, 0u32);
     let mut seg_start = 0;
+    // 外部调用可传入截断的运动学序列；只分析亚运动所需各列均存在的事件。
+    let available = frames
+        .len()
+        .min(kin.timestamps_ms.len())
+        .min(kin.pitch_deg.len())
+        .min(kin.unwrapped_yaw_deg.len())
+        .min(kin.angular_speed_deg_s.len())
+        .min(kin.yaw_eff_vel_deg_s.len())
+        .min(kin.pitch_vel_deg_s.len());
     for (idx, shot) in shots.iter().enumerate() {
+        if shot.frame_idx >= available
+            || !shot.timestamp_ms.is_finite()
+            || !kin.timestamps_ms[shot.frame_idx].is_finite()
+            || !shot.projection.is_finite()
+        {
+            continue;
+        }
         let sub = analyze_target_submovement(
             frames,
             kin,
@@ -172,6 +190,10 @@ pub fn analyze_flicks(
             shot.projection.geometry(),
         );
         seg_start = shot.frame_idx;
+        // f64 运算结果写入逐发 f32 字段时可能溢出，不能让一发污染整局均值。
+        if !sub.is_finite() {
+            continue;
+        }
         let ldlj = compute_ldlj(kin, sub.move_onset_idx, sub.shot_idx);
         let next = shots.get(idx + 1).map_or(frames.len(), |s| s.frame_idx);
         let (kind, delay) = classify_timing(frames, shot, sub.move_onset_idx, next);

@@ -8,7 +8,7 @@ use crate::gui::data::{
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
 use super::gate::{
-    evaluate_quality_gate, is_discrete_click_mechanism, resolve_mechanism_profile,
+    evaluate_quality_gate, is_discrete_click_mechanism, ordered_shots, resolve_mechanism_profile,
 };
 use super::schema::{DiagnosisConfig, GateStatus, HistoryComparisonSummary, MechanismProfile};
 use super::stats::{
@@ -20,29 +20,31 @@ pub fn best_grid_hit_window(
     shots: &[&ShotEventRecord],
     duration_sec: f64,
 ) -> Option<(f64, f64, usize, usize, f64, f64, usize)> {
-    if shots.len() < 24 || duration_sec < 20.0 {
+    if shots.len() < 24 || duration_sec < 20.0 || !valid_shot_times(shots, duration_sec) {
         return None;
     }
     let win_sec = if duration_sec < 40.0 { 7.0 } else { 10.0 };
     let step_sec = win_sec * 0.5;
     let max_start = (duration_sec - win_sec).max(0.0);
-    let mut grid_count = 0usize;
-    let mut start = 0.0;
-    let mut best: Option<(f64, f64, usize, usize, f64, f64)> = None;
-    while start <= max_start + 0.05 {
-        grid_count += 1;
-        let t0 = start * 1000.0;
-        let t1 = (start + win_sec) * 1000.0;
-        let mut count = 0usize;
-        let mut hits = 0usize;
-        for s in shots {
-            if s.t_ms >= t0 && s.t_ms <= t1 {
-                count += 1;
-                if s.is_hit {
-                    hits += 1;
-                }
+    // 只枚举有样本的窗口，避免极长时长导致空窗循环甚至浮点步长失效。
+    // 窗口含两端，正好落在网格点上的一发最多属于三个窗口。校正仍计入所有空窗。
+    let last = ((max_start + 0.05) / step_sec).floor() as usize;
+    let grid_count = last.checked_add(1)?;
+    let mut windows = std::collections::BTreeMap::new();
+    for s in shots {
+        let slot = (s.t_ms / (step_sec * 1000.0)) as usize;
+        for index in slot.saturating_sub(2)..=slot.min(last) {
+            let start = index as f64 * step_sec;
+            if s.t_ms >= start * 1000.0 && s.t_ms <= (start + win_sec) * 1000.0 {
+                let (count, hits) = windows.entry(index).or_insert((0usize, 0usize));
+                *count += 1;
+                *hits += usize::from(s.is_hit);
             }
         }
+    }
+    let mut best: Option<(f64, f64, usize, usize, f64, f64)> = None;
+    for (index, (count, hits)) in windows {
+        let t0 = index as f64 * step_sec * 1000.0;
         if count >= 8 {
             let hps = hits as f64 / win_sec;
             let acc = 100.0 * hits as f64 / count as f64;
@@ -50,9 +52,8 @@ pub fn best_grid_hit_window(
                 best = Some((t0, acc, hits, count, hps, win_sec));
             }
         }
-        start += step_sec;
     }
-    best.map(|(t0, acc, hits, count, hps, ws)| (t0, acc, hits, count, hps, ws, grid_count.max(1)))
+    best.map(|(t0, acc, hits, count, hps, ws)| (t0, acc, hits, count, hps, ws, grid_count))
 }
 
 /// 单局提取出的轻量可比特征向量
@@ -88,7 +89,7 @@ pub struct RunFeatures {
 #[derive(Debug, Clone)]
 pub struct HistoryBaseline {
     pub comparable_count: usize,
-    min_metric_runs: usize,
+    pub(super) min_metric_runs: usize,
     seen_runs: HashSet<(u64, u32, u64)>,
     /// Paired whole-run rates and accuracies from reconciled official counts.
     pub score_rates: Vec<f64>,
@@ -138,7 +139,8 @@ impl HistoryBaseline {
         } else {
             None
         };
-        let accuracy_delta_pp = self.metric_median(&self.accuracies).map(|m| self.current.accuracy_pct - m);
+        let accuracy_delta_pp = self.metric_median(&self.accuracies)
+            .map(|m| self.current.accuracy_pct - m).filter(|v| v.is_finite());
         let fire_rate_delta_pct = match (self.current.active_fire_rate, self.metric_median(&self.fire_rates)) {
             (Some(c), Some(m)) if m > 1e-6 => Some((c - m) / m * 100.0),
             _ => None,
@@ -184,25 +186,26 @@ pub(super) fn whole_run_accuracy_rate(report: &AiCoachSessionReport) -> Option<(
         })
 }
 
+pub(super) fn valid_shot_times(shots: &[&ShotEventRecord], duration: f64) -> bool {
+    let end = duration * 1000.0;
+    // 只容忍局末 50ms 内的采样/官方时长对账抖动；中点仍由有效局长决定，
+    // 不以最后一发延伸局长。明显越界、非法时间及非单调输入仍不可比较。
+    const TAIL_CLOCK_JITTER_MS: f64 = 50.0;
+    end.is_finite() && end > 0.0
+        && shots.iter().all(|s| (0.0..=end + TAIL_CLOCK_JITTER_MS).contains(&s.t_ms))
+}
+
 /// The cut is the midpoint of effective game time. A shot exactly at the cut belongs to H2.
 pub(super) fn time_half_index(
     shots: &[&ShotEventRecord],
     duration: f64,
     min: usize,
 ) -> Option<usize> {
-    let end = duration * 1000.0;
-    // 只容忍局末 50ms 内的采样/官方时长对账抖动；中点仍由有效局长决定，
-    // 不以最后一发延伸局长。明显越界、非法时间及非单调输入仍不可比较。
-    const TAIL_CLOCK_JITTER_MS: f64 = 50.0;
-    if !end.is_finite()
-        || end <= 0.0
-        || shots.iter().any(|s| !(0.0..=end + TAIL_CLOCK_JITTER_MS).contains(&s.t_ms))
-        || shots.windows(2).any(|w| w[0].t_ms > w[1].t_ms)
-    {
+    if !valid_shot_times(shots, duration) || shots.windows(2).any(|w| w[0].t_ms > w[1].t_ms) {
         return None;
     }
-    let mid = shots.partition_point(|s| s.t_ms < end * 0.5);
-    (mid >= min && shots.len() - mid >= min).then_some(mid)
+    let mid = shots.partition_point(|s| s.t_ms < duration * 1000.0 * 0.5);
+    (mid > 0 && mid < shots.len() && mid >= min && shots.len() - mid >= min).then_some(mid)
 }
 
 fn is_comparable(
@@ -290,15 +293,16 @@ pub fn extract_run_features(
         flick_angle_median_deg,
         h2_over_h1_isi_ratio,
     ) = if discrete {
-        let mut shots: Vec<_> = report.shot_events.iter().collect();
-        shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
+        let shots = ordered_shots(report);
         let times: Vec<f64> = shots.iter().map(|s| s.t_ms).collect();
-        let rate = active_fire_rate_from_times(&times);
+        let valid_times = valid_shot_times(&shots, dur);
+        let rate = active_fire_rate_from_times(&times).filter(|_| valid_times);
 
         let open_end_ms = (dur * 0.25).min(config.opening_window_max_sec) * 1000.0;
         let open_shots: Vec<_> = shots.iter().filter(|s| s.t_ms <= open_end_ms).collect();
         let rest_shots: Vec<_> = shots.iter().filter(|s| s.t_ms > open_end_ms).collect();
-        let open_diff = if report.session_meta.integrity_check.opening_baseline_compensated_fired <= 2
+        let open_diff = if valid_times && !open_shots.is_empty() && !rest_shots.is_empty()
+            && report.session_meta.integrity_check.opening_baseline_compensated_fired <= 2
             && open_shots.len() >= config.opening_min_shots
             && rest_shots.len() >= config.opening_min_rest_shots
         {
@@ -402,7 +406,8 @@ pub fn extract_run_features(
 
     let il = report.flick_kinetics.initial_landing_classification_pct;
     let has_landing = discrete && report.flick_kinetics.total_flicks_analyzed >= 15;
-    let overkill_ms = if report.target_switching.avg_overkill_stop_delay_ms > 0.0
+    let overkill_ms = if report.target_switching.avg_overkill_stop_delay_ms.is_finite()
+        && report.target_switching.avg_overkill_stop_delay_ms > 0.0
         && report.overall_summary.kills_total >= 15
     {
         Some(report.target_switching.avg_overkill_stop_delay_ms as f64)
@@ -411,25 +416,29 @@ pub fn extract_run_features(
     };
 
     let ta = &report.tracking_analysis;
-    let tracking_tot_pct = if ta.applicable && ta.time_on_target_pct > 0.0 {
+    let tracking = ta.applicable && matches!(mechanism,
+        MechanismProfile::ContinuousTracking | MechanismProfile::BeamSwitching);
+    let tracking_tot_pct = if tracking && ta.time_on_target_pct > 0.0 && ta.time_on_target_pct <= 100.0 {
         Some(ta.time_on_target_pct as f64)
     } else {
         None
     };
-    let core_share_pct = if ta.applicable
+    let core_share_pct = if tracking && ta.observed_ms.is_finite()
         && ta.observed_ms >= config.tracking_min_observed_ms
+        && (0.0..=100.0).contains(&ta.core_tracking_pct)
+        && (0.0..=100.0).contains(&ta.edge_tracking_pct)
         && (ta.core_tracking_pct + ta.edge_tracking_pct) >= 15.0
     {
         Some(100.0 * ta.core_tracking_pct as f64 / (ta.core_tracking_pct + ta.edge_tracking_pct) as f64)
     } else {
         None
     };
-    let velocity_gain_mean = if ta.applicable && ta.velocity_gain_mean > 0.05 {
+    let velocity_gain_mean = if tracking && ta.velocity_gain_mean.is_finite() && ta.velocity_gain_mean > 0.05 {
         Some(ta.velocity_gain_mean as f64)
     } else {
         None
     };
-    let avg_reacquisition_ms = if ta.applicable
+    let avg_reacquisition_ms = if tracking && ta.avg_reacquisition_ms.is_finite()
         && ta.reacquisition_count >= config.tracking_min_reacq_count
         && ta.avg_reacquisition_ms > 0.0
     {
@@ -437,7 +446,7 @@ pub fn extract_run_features(
     } else {
         None
     };
-    let reversal_latency_ms = if ta.applicable
+    let reversal_latency_ms = if tracking && ta.reversal_reaction_latency_ms_avg.is_finite()
         && ta.reversal_count >= config.tracking_min_reversal_count
         && ta.reversal_reaction_latency_ms_avg > 0.0
     {
@@ -445,7 +454,7 @@ pub fn extract_run_features(
     } else {
         None
     };
-    let max_on_target_streak_ms = if ta.applicable && ta.max_on_target_streak_ms > 0.0 {
+    let max_on_target_streak_ms = if tracking && ta.max_on_target_streak_ms.is_finite() && ta.max_on_target_streak_ms > 0.0 {
         Some(ta.max_on_target_streak_ms as f64)
     } else {
         None
@@ -458,8 +467,8 @@ pub fn extract_run_features(
         kills_per_min,
         open_minus_rest_pp,
         h2_minus_h1_pp,
-        overshoot_pct: has_landing.then_some(il.overshoot as f64),
-        undershoot_pct: has_landing.then_some(il.undershoot as f64),
+        overshoot_pct: (has_landing && (0.0..=100.0).contains(&il.overshoot)).then_some(il.overshoot as f64),
+        undershoot_pct: (has_landing && (0.0..=100.0).contains(&il.undershoot)).then_some(il.undershoot as f64),
         micro_corr_median_ms,
         ttfm_median_ms,
         primary_flick_median_ms,

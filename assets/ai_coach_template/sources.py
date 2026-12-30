@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import glob
 import json
-import math
 import struct
 import subprocess
 import os
@@ -26,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from coach_document_io import _sibling_tmp
+from coach_document_io import _sibling_tmp, load_json as _load_json, safe_windows_filename
 import kinematics as km
 import perf_parser as pp
 import sce_parser as sp
@@ -50,12 +49,24 @@ SOURCE_PRIORITY = {
 }
 
 
-def _load_json(path: str, default: Any = None) -> Any:
+def _valid_start(value: Any) -> bool:
+    if type(value) not in (int, float) or not value > 0:
+        return False
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError, RecursionError):
-        return default
+        datetime.fromtimestamp(value / 1000.0, tz=CST)
+        return True
+    except (ValueError, OSError, OverflowError):
+        return False
+
+
+def _valid_run(entry: Dict[str, Any]) -> bool:
+    duration = entry.get("duration_ms")
+    facts = entry.get("facts")
+    return (isinstance(entry.get("scenario"), str) and _valid_start(entry.get("window_start_epoch_ms"))
+            and type(duration) in (int, float) and 0 < duration <= sys.float_info.max
+            and isinstance(facts, dict) and all(
+                facts.get(key) is None or type(facts[key]) is int and 0 <= facts[key] <= 0xFFFFFFFF
+                for key in ("hits", "misses", "kills", "deaths", "overshots")))
 
 
 def format_epoch_local(epoch_ms: Optional[int]) -> str:
@@ -79,7 +90,8 @@ class CacheIndex:
         self.path = path
         self.dirty = False
         raw = _load_json(path, {}) or {}
-        if raw.get("engine_version") != km.ENGINE_VERSION:
+        if (not isinstance(raw, dict) or raw.get("engine_version") != km.ENGINE_VERSION
+                or not isinstance(raw.get("entries"), dict)):
             self.entries: Dict[str, Dict[str, Any]] = {}
             self.dirty = True
         else:
@@ -87,7 +99,13 @@ class CacheIndex:
 
     def get(self, file_path: str) -> Optional[Dict[str, Any]]:
         item = self.entries.get(file_path)
-        if not item:
+        if not isinstance(item, dict):
+            return None
+        if os.path.basename(file_path) == "overview.json":
+            if not isinstance(item.get("overview"), dict) or not isinstance(item.get("scenario"), str):
+                return None
+        elif (not isinstance(item.get("source"), str) or item["source"] not in SOURCE_PRIORITY
+              or not isinstance(item.get("domain"), str) or not _valid_run(item)):
             return None
         try:
             st = os.stat(file_path)
@@ -118,7 +136,7 @@ class CacheIndex:
                 tmp = _sibling_tmp(path, cleanup)
                 with tmp.open("w", encoding="utf-8") as f:
                     json.dump({"engine_version": km.ENGINE_VERSION, "entries": self.entries},
-                              f, ensure_ascii=False)
+                              f, ensure_ascii=False, allow_nan=False)
                 # Windows 对同一目标并行 rename 可能返回临时拒绝访问/共享冲突，
                 # 即使两个源文件均已关闭。只重试明确的系统冲突码，等待总上限 310ms。
                 for attempt in range(6):
@@ -129,7 +147,7 @@ class CacheIndex:
                         if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
                             raise
                         time.sleep(0.01 * 2**attempt)
-        except OSError as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             print(f"[sources] 未能写入可重建的索引缓存：{exc}", file=sys.stderr)
             return
         self.dirty = False
@@ -142,7 +160,7 @@ def index_ac_analyses(cache: Optional[CacheIndex] = None) -> Dict[int, Dict[str,
     if not os.path.isdir(base):
         return out
     for name in os.listdir(base):
-        if not name.isdigit():
+        if not name.isdecimal():
             continue
         aid = int(name)
         adir = os.path.join(base, name)
@@ -154,10 +172,11 @@ def index_ac_analyses(cache: Optional[CacheIndex] = None) -> Dict[int, Dict[str,
             out[aid] = item
             continue
         ov = _load_json(ov_p)
-        if not ov or ov.get("status") != "done":
+        if not isinstance(ov, dict) or ov.get("status") != "done" or not isinstance(ov.get("scenario"), str):
             continue
         ev = _load_json(os.path.join(adir, "evidence.json"), {}) or {}
-        w0 = (ev.get("canonical_time_window") or {}).get("start_ms")
+        window = ev.get("canonical_time_window") if isinstance(ev, dict) else None
+        w0 = window.get("start_ms") if isinstance(window, dict) else None
         item = {
             "id": aid,
             "scenario": ov.get("scenario"),
@@ -232,14 +251,6 @@ def _scan_native_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             cached = cache.get(p)
             if isinstance(cached, dict):
                 e = dict(cached)
-                w0_c = e.get("window_start_epoch_ms")
-                if not isinstance(w0_c, (int, float)) or isinstance(w0_c, bool) or not math.isfinite(w0_c):
-                    e["window_start_epoch_ms"] = 0
-                dur_c = e.get("duration_ms")
-                if not isinstance(dur_c, (int, float)) or isinstance(dur_c, bool) or not math.isfinite(dur_c):
-                    e["duration_ms"] = 60000
-                if not isinstance(e.get("scenario"), str):
-                    e["scenario"] = "?"
                 e["source_path"] = p
                 e["trace_path"] = p
                 entries.append(e)
@@ -254,15 +265,8 @@ def _scan_native_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             if pf is not None and not isinstance(pf, dict):
                 pf = None
             sc = data.get("scenario") or st.get("scenario") or "?"
-            if not isinstance(sc, str):
-                sc = str(sc)
             w0 = data.get("window_start_epoch_ms") or st.get("window_start_epoch_ms")
-            if not isinstance(w0, (int, float)) or isinstance(w0, bool) or not math.isfinite(w0):
-                w0 = 0
-            dur = data.get("duration_ms") or st.get("duration_ms") or 60000
-            if not isinstance(dur, (int, float)) or isinstance(dur, bool) or not math.isfinite(dur):
-                dur = 60000
-            dom = km.classify_domain(sc, st, pf)
+            dur = data.get("duration_ms", st.get("duration_ms", 60000))
             records = data.get("records")
             has_tr = isinstance(records, list) and len(records) >= 10
             raw_facts = st.get("facts")
@@ -273,7 +277,6 @@ def _scan_native_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
                 "source": "native",
                 "has_trace": has_tr,
                 "scenario": sc,
-                "domain": dom,
                 "window_start_epoch_ms": w0,
                 "duration_ms": dur,
                 "facts": facts_dict,
@@ -288,6 +291,9 @@ def _scan_native_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
                 "csv_path": data.get("csv_path"),
                 "perf_path": data.get("perf_path"),
             }
+            if not _valid_run(e):
+                continue
+            e["domain"] = km.classify_domain(sc, st, pf)
             cache.put(p, {k: v for k, v in e.items() if k not in ("source_path", "trace_path")})
             entries.append(e)
         except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, zlib.error) as exc:
@@ -304,7 +310,7 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
     for mp in glob.glob(os.path.join(rdir, "*", "meta.json")):
         r_folder = os.path.dirname(mp)
         rid_str = os.path.basename(r_folder)
-        if not rid_str.isdigit():
+        if not rid_str.isdecimal():
             continue
         rid = int(rid_str)
         cached = cache.get(mp)
@@ -319,6 +325,11 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             continue
         w0 = meta.get("window_start_epoch_ms")
         sc = meta.get("scenario") or "?"
+        if not isinstance(sc, str) or not _valid_start(w0):
+            continue
+        if any(meta.get(k) is not None and not isinstance(meta[k], str)
+               for k in ("mouse_trace_path", "video_path", "stats_path", "performance_path")):
+            continue
         t_path = meta.get("mouse_trace_path")
         has_tr = meta.get("trace_state") == "attached" and bool(t_path) and os.path.exists(t_path)
         v_path = meta.get("video_path")
@@ -326,7 +337,7 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
 
         csv_p = meta.get("stats_path")
         ss_obj = meta.get("stats_summary") if isinstance(meta.get("stats_summary"), dict) else {}
-        if not (csv_p and os.path.exists(csv_p)) and ss_obj.get("file_name"):
+        if not (csv_p and os.path.exists(csv_p)) and safe_windows_filename(ss_obj.get("file_name")):
             cand = os.path.join(KOVAAK_STATS_DIR, ss_obj["file_name"])
             if os.path.exists(cand):
                 csv_p = cand
@@ -344,13 +355,13 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             "hits": pp._safe_int(ss.get("Hit Count")),
             "misses": pp._safe_int(ss.get("Miss Count")),
             "score": pp._safe_float(ss.get("Score")),
-            "avg_ttk_s": pp._safe_float(ss.get("Avg TTK")),
-            "fight_time_s": pp._safe_float(ss.get("Fight Time")),
+            "avg_ttk_s": pp._seconds(ss.get("Avg TTK")),
+            "fight_time_s": pp._seconds(ss.get("Fight Time")),
             "overshots": pp._safe_int(ss.get("Total Overshots"), 0),
             "damage_done": pp._safe_float(ss.get("Damage Done")),
         }
         align_obj = meta.get("alignment_summary") if isinstance(meta.get("alignment_summary"), dict) else {}
-        dur = align_obj.get("duration_ms") or 60000
+        dur = align_obj.get("duration_ms", 60000)
         st_stub = {"facts": facts, "kills_rows": []}
         dom = km.classify_domain(sc, st_stub, None)
         e = {
@@ -374,6 +385,8 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             "perf_path": perf_p if (perf_p and os.path.exists(perf_p)) else None,
             "ac_run_id": rid,
         }
+        if not _valid_run(e):
+            continue
         cache.put(mp, {k: v for k, v in e.items() if k != "source_path"})
         entries.append(e)
     return entries
@@ -432,7 +445,7 @@ def discover_unified_runs(cache: Optional[CacheIndex] = None) -> List[Dict[str, 
     # Merge all candidates, preferring traced + higher priority sources
     all_raw = native_entries + ac_entries + refleks_entries + csv_entries
     # Sort chronologically first, then deduplicate within +-4000ms for same scenario
-    all_raw = [e for e in all_raw if e.get("window_start_epoch_ms")]
+    all_raw = [e for e in all_raw if _valid_run(e)]
     all_raw.sort(key=lambda e: (e["window_start_epoch_ms"], 0 if e.get("has_trace") else 1, SOURCE_PRIORITY.get(e["source"], 9)))
 
     merged: List[Dict[str, Any]] = []
@@ -474,7 +487,7 @@ def discover_unified_runs(cache: Optional[CacheIndex] = None) -> List[Dict[str, 
     # Attach ac_analysis_id if one exists within +-5000ms
     an_by_sc: Dict[str, List[Tuple[int, int]]] = {}
     for aid, info in analyses.items():
-        if info.get("window_start_epoch_ms"):
+        if _valid_start(info.get("window_start_epoch_ms")) and isinstance(info.get("scenario"), str):
             an_by_sc.setdefault((info.get("scenario") or "").strip().lower(), []).append(
                 (info["window_start_epoch_ms"], aid)
             )
@@ -571,7 +584,9 @@ def load_full_run(entry: Dict[str, Any], cache: Optional[CacheIndex] = None) -> 
     entry["domain"] = dom
 
     analysis = None
-    if records:
+    # Tracking analysis also iterates two-second windows. Keep the source
+    # metadata even when the time series is outside the chart range.
+    if records and 0 < stats_data.get("duration_ms", 60000) <= pp.MAX_TIMELINE_SECONDS * 1000:
         analysis = km.analyze_run(
             dom,
             records,

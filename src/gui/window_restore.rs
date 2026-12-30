@@ -71,7 +71,7 @@ impl WindowRect {
         let it = self.top.max(other.top);
         let ir = self.right.min(other.right);
         let ib = self.bottom.min(other.bottom);
-        ((ir - il).max(0), (ib - it).max(0))
+        (ir.saturating_sub(il).max(0), ib.saturating_sub(it).max(0))
     }
 
     #[inline]
@@ -146,8 +146,12 @@ pub fn compute_repaired_normal_rect(
         let scale = dpi_scale(dpi);
         let default_w = ((DEFAULT_WINDOW_INNER_W * scale).round() as i32 + 24).min(work_w);
         let default_h = ((DEFAULT_WINDOW_INNER_H * scale).round() as i32 + 60).min(work_h);
-        let left = work_area.left + (work_w - default_w) / 2;
-        let top = work_area.top + (work_h - default_h) / 2;
+        let left = work_area
+            .left
+            .saturating_add(work_w.saturating_sub(default_w) / 2);
+        let top = work_area
+            .top
+            .saturating_add(work_h.saturating_sub(default_h) / 2);
         return Some(WindowRect::new(
             left,
             top,
@@ -942,5 +946,24 @@ mod tests {
     #[test]
     fn test_win32_guard_repairs_collapsed_hidden_window_placement_without_showing() {
         win_impl::test_helpers::run_hidden_collapsed_placement_repair_test();
+    }
+
+    #[test]
+    fn w6_extreme_virtual_desktop_coords_never_overflow() {
+        let huge = WindowRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!(huge.intersection_size(huge), (i32::MAX, i32::MAX));
+        let neg = WindowRect::new(-3840, -2160, 0, 0);
+        let zero = WindowRect::new(0, 0, 0, 0);
+        assert_eq!(neg.intersection_size(zero), (0, 0));
+        let collapsed = WindowRect::new(-100, -100, -90, -90);
+        for work in [
+            WindowRect::new(0, 0, 320, 240),
+            WindowRect::new(-3840, -2160, 0, 0),
+            WindowRect::new(0, 0, 3840, 2160),
+            zero,
+        ] {
+            let repaired = compute_repaired_normal_rect(collapsed, work, None, 192);
+            assert!(repaired.is_some());
+        }
     }
 }

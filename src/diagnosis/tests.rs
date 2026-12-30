@@ -1,6 +1,7 @@
 //! 核心本局自动诊断引擎单元测试（全部使用纯合成夹具，零个人数据依赖）。
 
 use super::*;
+mod edges;
 use crate::collector::perf_watcher::{PerfDecodedRun, PerfSecondBucket};
 use crate::types::{
     AiCoachSessionReport, ClickDisturbance, DirectionalSectorStats, FatigueSegment,

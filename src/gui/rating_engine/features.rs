@@ -61,11 +61,7 @@ fn nonnegative(v: f32) -> Option<f64> {
 }
 
 pub(super) fn gain_error(t: &crate::types::TrackingAnalysis) -> Option<f64> {
-    (has_tracking_gain(t)
-        && t.velocity_gain_mean.is_finite()
-        && t.velocity_gain_p25_p75
-            .is_none_or(|[p, q]| p.is_finite() && q.is_finite() && p <= q))
-    .then(|| (t.velocity_gain_mean as f64 - 1.).abs())
+    has_tracking_gain(t).then(|| (t.velocity_gain_mean as f64 - 1.).abs())
 }
 
 pub(super) fn extract(r: &AiCoachSessionReport) -> Vec<Sample> {

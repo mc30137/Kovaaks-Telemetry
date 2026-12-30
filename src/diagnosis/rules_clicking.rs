@@ -5,7 +5,7 @@ use crate::gui::data::is_beam_tick_session;
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
 use super::baseline::HistoryBaseline;
-use super::gate::is_discrete_click_mechanism;
+use super::gate::{is_discrete_click_mechanism, ordered_shots, valid_speed_sample};
 use super::schema::{
     AbstentionNotice, ActionSuggestion, BilingualText, DiagnosisCode, DiagnosisConfig,
     DiagnosisFinding, EpistemicLevel, FindingPolarity, FindingSeverity, MechanismProfile,
@@ -26,7 +26,7 @@ pub fn evaluate_clicking_rules(
         return;
     }
 
-    let shots: Vec<&ShotEventRecord> = report.shot_events.iter().collect();
+    let shots = ordered_shots(report);
     if shots.is_empty() {
         return;
     }
@@ -50,19 +50,14 @@ fn check_speed_accuracy_intra_run(
     let mut valid: Vec<&ShotEventRecord> = shots
         .iter()
         .copied()
-        .filter(|s| {
-            s.shot_angular_speed_deg_s > 0.0
-                && s.shot_angular_speed_deg_s.is_finite()
-                && s.flick_angle_deg >= 0.5
-                && s.flick_angle_deg.is_finite()
-        })
+        .filter(|s| valid_speed_sample(s))
         .collect();
     if valid.len() < config.speed_tradeoff_min_shots {
         abstentions.push(AbstentionNotice {
             topic: "speed_accuracy_intra".to_string(),
             reason: BilingualText::new(
-                "有效开火帧角速度样本不足（旧版报告缺少该字段），已跳过局内速度-命中分层检验。",
-                "Insufficient shot angular speed samples (missing in legacy reports); skipping intra-run speed-accuracy test.",
+                "同时具备有效角速度与甩枪角度的样本不足，跳过局内速度与命中率分层检验。",
+                "Too few shots with usable angular speed and flick angle for the speed–accuracy check.",
             ),
         });
         return;
@@ -198,7 +193,7 @@ fn check_speed_accuracy_cross_run(
     ) else {
         return;
     };
-    if med_rate <= 1e-4 {
+    if med_rate <= 1e-4 || !baseline.current.score.is_finite() || !baseline.current.accuracy_pct.is_finite() {
         return;
     }
     let acc_diff = baseline.current.accuracy_pct - med_acc;
@@ -391,7 +386,9 @@ fn check_landing_error_impact(
             let p = (over_hits + under_hits) as f64 / (over_n + under_n) as f64;
             let pooled_se = 100.0 * (p * (1.0 - p) * (1.0 / over_n as f64 + 1.0 / under_n as f64)).sqrt();
             let z = t.diff_pct / t.se_pct.max(pooled_se);
-            if t.diff_pct <= -config.landing_miss_diff_pp && z <= -config.z_threshold {
+            if t.diff_pct <= -config.landing_miss_diff_pp && z <= -config.z_threshold
+                && report.flick_kinetics.avg_overshoot_magnitude_deg.is_finite()
+            {
                 let over_pct = 100.0 * over_n as f64 / (over_n + under_n + on_n) as f64;
                 candidate = Some(DiagnosisFinding {
                     code: DiagnosisCode::LandingErrorImpact,
@@ -572,7 +569,7 @@ fn check_ttfs_stage_bottleneck(
     let (Some(cur_tot), Some(base_tot), Some(cur_score), Some(base_score)) = (
         baseline.current.total_ttfs_median_ms,
         baseline.metric_median(&baseline.total_ttfs_ms),
-        Some(baseline.current.score),
+        Some(baseline.current.score).filter(|s| s.is_finite()),
         baseline.metric_median(&baseline.scores),
     ) else {
         return;
@@ -690,13 +687,15 @@ fn check_directional_weakness(
         ("S", d.s),
         ("SE", d.se),
     ];
-    let enough: Vec<_> = sectors.iter().filter(|(_, s)| s.count >= config.sector_min_count).collect();
-    if enough.len() < 3 {
+    let enough: Vec<_> = sectors.iter().filter(|(_, s)| {
+        s.count >= config.sector_min_count && (0.0..=100.0).contains(&s.acc_pct)
+    }).collect();
+    if enough.len() < 3 || enough.iter().try_fold(0u32, |n, (_, s)| n.checked_add(s.count)).is_none() {
         abstentions.push(AbstentionNotice {
             topic: "directional_weakness".to_string(),
             reason: BilingualText::new(
-                "具备足够样本的方向不足 3 个，暂不判断方向性弱点。",
-                "Fewer than 3 direction sectors have enough samples; skipping directional weakness check.",
+                "具备有效样本的方向不足 3 个或计数溢出，暂不判断方向性弱点。",
+                "Fewer than 3 usable sectors or a count overflow prevented directional comparison.",
             ),
         });
         return;
@@ -705,11 +704,11 @@ fn check_directional_weakness(
     let mut worst: Option<(&str, f64, f64, u32, f32, f32, f64)> = None;
     let z_crit = bonferroni_z_one_sided(enough.len(), 0.05);
     for &&(name, st) in &enough {
-        let s_hits = ((st.acc_pct / 100.0) * st.count as f32).round() as u32;
+        let s_hits = (((st.acc_pct / 100.0) * st.count as f32).round() as u32).min(st.count);
         let (mut rest_hits, mut rest_n) = (0u32, 0u32);
         for &&(oname, ost) in &enough {
             if oname != name {
-                rest_hits += ((ost.acc_pct / 100.0) * ost.count as f32).round() as u32;
+                rest_hits += (((ost.acc_pct / 100.0) * ost.count as f32).round() as u32).min(ost.count);
                 rest_n += ost.count;
             }
         }
@@ -732,14 +731,19 @@ fn check_directional_weakness(
         .take(5)
         .map(|s| s.shot_id)
         .collect();
-    let lean_zh = if ov_pct > un_pct + 10.0 {
+    let valid_lean = (0.0..=100.0).contains(&ov_pct) && (0.0..=100.0).contains(&un_pct);
+    let lean_zh = if !valid_lean {
+        "过冲与欠冲占比不可用".to_string()
+    } else if ov_pct > un_pct + 10.0 {
         format!("偏过冲 {:.0}%", ov_pct)
     } else if un_pct > ov_pct + 10.0 {
         format!("偏欠冲 {:.0}%", un_pct)
     } else {
         "过冲/欠冲接近".to_string()
     };
-    let lean_en = if ov_pct > un_pct + 10.0 {
+    let lean_en = if !valid_lean {
+        "overshoot and undershoot shares unavailable".to_string()
+    } else if ov_pct > un_pct + 10.0 {
         format!("overshoot {:.0}%", ov_pct)
     } else if un_pct > ov_pct + 10.0 {
         format!("undershoot {:.0}%", un_pct)
@@ -773,8 +777,8 @@ fn check_directional_weakness(
         ),
         observation: BilingualText::new(
             format!(
-                "向 {dir} 方向（n={count}）命中率 {:.1}%，比其余方向低 {:.1} 个百分点（{lean_zh}）。",
-                dir_acc, -diff_pp
+                "向 {dir} 方向（n={count}）命中率 {:.1}%，其余方向为 {:.1}%，差值 {:+.1} 个百分点（{lean_zh}）。",
+                dir_acc, rest_acc, diff_pp
             ),
             format!(
                 "Toward {dir} (n={count}), accuracy was {:.1}% vs. {:.1}% elsewhere ({:+.1} pp, {lean_en}).",
@@ -904,11 +908,7 @@ fn check_switching_efficiency(
         });
     }
 
-    if mechanism == MechanismProfile::TargetSwitching
-        && report.overall_summary.kills_total >= 15
-        && report.target_switching.avg_overkill_stop_delay_ms > 0.0
-    {
-        let ovk = report.target_switching.avg_overkill_stop_delay_ms as f64;
+    if let Some(ovk) = baseline.current.overkill_ms.filter(|_| mechanism == MechanismProfile::TargetSwitching) {
         let base_ovk = baseline.metric_median(&baseline.overkill_ms);
         let triggered = match base_ovk {
             Some(b) if baseline.baseline_ready => ovk - b >= 25.0,
@@ -1004,6 +1004,12 @@ fn check_firing_timing_and_slip(
                 ),
             ),
         });
+    } else if !super::gate::valid_miss_timing(b) {
+        abstentions.push(AbstentionNotice {
+            topic: "firing_timing".into(),
+            reason: BilingualText::new("早按或晚按数据无效，跳过时机判断。",
+                "Invalid early or late click data. Timing assessment skipped."),
+        });
     } else if b.early_click_pct >= 38.0 && b.late_click_pct >= 38.0 {
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::MixedClickTimingInstability,
@@ -1038,7 +1044,7 @@ fn check_firing_timing_and_slip(
             }),
             evidence: vec![MetricTrace {
                 metric_key: "early_late_miss_pct".to_string(),
-                label: BilingualText::new("早按/晚按空枪占比", "Early vs. late miss share"),
+                label: BilingualText::new("早按与晚按空枪合计占比", "Combined early and late miss share"),
                 observed_value: (b.early_click_pct + b.late_click_pct) as f64,
                 baseline_value: None,
                 unit: "%".to_string(),
@@ -1051,7 +1057,7 @@ fn check_firing_timing_and_slip(
     } else if b.early_click_pct >= 42.0 && b.early_click_pct >= b.late_click_pct + 12.0 {
         let ids: Vec<u32> = shots
             .iter()
-            .filter(|s| s.miss_timing_kind == "EARLY_CLICK")
+            .filter(|s| !s.is_hit && s.miss_timing_kind == "EARLY_CLICK")
             .take(5)
             .map(|s| s.shot_id)
             .collect();
@@ -1098,7 +1104,7 @@ fn check_firing_timing_and_slip(
     } else if b.late_click_pct >= 42.0 && b.late_click_pct >= b.early_click_pct + 12.0 {
         let ids: Vec<u32> = shots
             .iter()
-            .filter(|s| s.miss_timing_kind == "LATE_CLICK")
+            .filter(|s| !s.is_hit && s.miss_timing_kind == "LATE_CLICK")
             .take(5)
             .map(|s| s.shot_id)
             .collect();
@@ -1150,19 +1156,14 @@ fn check_firing_timing_and_slip(
     let total_shots = shots.len() as u32;
     let total_misses = shots.iter().filter(|s| !s.is_hit).count() as u32;
     if slip_n >= 4
+        && slip_n <= total_misses
         && total_shots > 0
         && ((slip_n as f64 / total_shots as f64) >= 0.05
             || (total_misses > 0 && (slip_n as f64 / total_misses as f64) >= 0.30))
     {
-        let dir_text = if cd.dominant_pull_direction.trim().is_empty() {
-            "混合方向"
-        } else {
-            cd.dominant_pull_direction.trim()
-        };
-        let dir_en = if cd.dominant_pull_direction.trim().is_empty() {
-            "mixed directions"
-        } else {
-            cd.dominant_pull_direction.trim()
+        let (dir_zh, dir_en) = match cd.dominant_pull_direction.trim() {
+            "" | "NONE" => (String::new(), String::new()),
+            dir => (format!("，主要偏向 {dir}"), format!(", mostly toward {dir}")),
         };
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::ClickMomentSlip,
@@ -1176,11 +1177,11 @@ fn check_firing_timing_and_slip(
             ),
             observation: BilingualText::new(
                 format!(
-                    "有 {} 发（占总开火 {:.1}%）在开火前准星曾在靶内、点击瞬间已滑出，主要偏向 {}。",
-                    slip_n, 100.0 * slip_n as f64 / total_shots as f64, dir_text
+                    "有 {} 发（占总开火 {:.1}%）在开火前准星曾在靶内、点击瞬间已滑出{dir_zh}。",
+                    slip_n, 100.0 * slip_n as f64 / total_shots as f64
                 ),
                 format!(
-                    "{} shots ({:.1}% of shots) were on target just before firing and slipped off at click time, mostly toward {dir_en}.",
+                    "{} shots ({:.1}% of shots) were on target just before firing and slipped off at click time{dir_en}.",
                     slip_n, 100.0 * slip_n as f64 / total_shots as f64
                 ),
             ),
@@ -1204,7 +1205,7 @@ fn check_firing_timing_and_slip(
                 observed_value: 100.0 * slip_n as f64 / total_shots as f64,
                 baseline_value: None,
                 unit: "%".to_string(),
-                sample_size: slip_n,
+                sample_size: total_shots,
                 time_range: None,
                 example_shot_ids: Vec::new(),
             }],

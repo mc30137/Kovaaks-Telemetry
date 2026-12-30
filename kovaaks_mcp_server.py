@@ -33,7 +33,7 @@ import re
 import sys
 import math
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from kovaaks_mcp_replay import (
@@ -76,18 +76,20 @@ def _resolve_inside_project(user_path: str) -> Tuple[Optional[Path], Optional[st
 
     root = project_root()
     raw = Path(user_path.strip().replace("\\", "/"))
+    for part in raw.parts:
+        if part not in (raw.anchor, "..") and not _valid_path_component(part):
+            return None, "非法路径组件或保留设备名"
     candidate = raw if raw.is_absolute() else (root / raw)
     try:
         resolved = candidate.expanduser().resolve()
-    except OSError as exc:  # pragma: no cover - Windows 路径异常兜底
+        if resolved != root and root not in resolved.parents:
+            return None, f"路径越界：{resolved} 不在项目根目录 {root} 内"
+        if not resolved.exists():
+            return None, f"文件不存在：{resolved}"
+        if not resolved.is_file():
+            return None, f"不是普通文件：{resolved}"
+    except (OSError, ValueError, RuntimeError) as exc:
         return None, f"路径无法解析: {exc}"
-
-    if resolved != root and root not in resolved.parents:
-        return None, f"路径越界：{resolved} 不在项目根目录 {root} 内"
-    if not resolved.exists():
-        return None, f"文件不存在：{resolved}"
-    if not resolved.is_file():
-        return None, f"不是普通文件：{resolved}"
     return resolved, None
 
 
@@ -104,21 +106,20 @@ def _error(message: str) -> Dict[str, Any]:
     return {"status": "error", "error": message}
 
 
+def _valid_path_component(name: str) -> bool:
+    if (not isinstance(name, str) or not name or name.endswith((" ", "."))
+            or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name)):
+        return False
+    try:
+        return len(name.encode("utf-16-le")) <= 510 and not re.fullmatch(
+            r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]",
+            name.split(".", 1)[0].rstrip(" "), re.IGNORECASE)
+    except UnicodeEncodeError:
+        return False
+
+
 def _is_safe_replay_filename(name: str) -> bool:
-    """仅允许纯文件名：拒绝路径分隔符、上级目录、驱动器前缀、NUL 字节或绝对路径。"""
-    if not name or name in (".", ".."):
-        return False
-    if any(ch in name for ch in ("/", "\\", ":", "\x00")):
-        return False
-    if ".." in name:
-        return False
-    if os.path.isabs(name) or Path(name).is_absolute():
-        return False
-    if PureWindowsPath(name).drive or PureWindowsPath(name).is_absolute():
-        return False
-    if Path(name).name != name:
-        return False
-    return True
+    return _valid_path_component(name) and ".." not in name
 
 
 def _resolve_within_root(candidate: Path, root: Path) -> Optional[Path]:
@@ -126,7 +127,7 @@ def _resolve_within_root(candidate: Path, root: Path) -> Optional[Path]:
     try:
         resolved = candidate.resolve()
         root_resolved = root.resolve()
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     if resolved == root_resolved or root_resolved in resolved.parents:
         return resolved
@@ -242,8 +243,14 @@ def read_project_source(
 
 
 def _load_json(path: Path) -> Any:
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        return json.load(fh)
+    def finite(token: str) -> float:
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError("JSON 数值必须有限")
+        return number
+
+    with path.open("r", encoding="utf-8-sig") as fh:
+        return json.load(fh, parse_float=finite, parse_constant=finite)
 
 
 def _grid_peak_summary(grid: Any) -> Optional[Dict[str, Any]]:
@@ -377,7 +384,7 @@ def _replay_summary(
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     clean_name = replay_name.strip()
-    if not _is_safe_replay_filename(clean_name):
+    if clean_name != replay_name or not _is_safe_replay_filename(clean_name):
         return {
             "file": replay_name,
             "exists": False,
@@ -552,14 +559,18 @@ def read_telemetry_data(
         data = _load_json(resolved)
     except OSError as exc:
         return {"status": "error", "error": f"读取失败：{exc}", "resolved_path": str(resolved)}
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return {"status": "error", "error": f"JSON 解析失败：{exc}", "resolved_path": str(resolved)}
 
     if not isinstance(data, dict):
         return {"status": "error", "error": "顶层不是 JSON 对象，非 Route 3 报告", "resolved_path": str(resolved)}
 
     # 侧车和主报告是两类证据，保持独立摘要路径。
+    if replay_tier is not None and not isinstance(replay_tier, str):
+        return _error("回放档位必须是字符串")
     if "replay_version" in data and "frames" in data and "session_meta" not in data:
+        if data["replay_version"] != "1.0.0" or not _valid_replay_timing(data["frames"], data.get("duration_ms")):
+            return _error("回放版本、时长或帧数据无效")
         return _summarize_direct_sidecar(resolved, data, replay_tier, replay_start_sec, replay_end_sec)
     return _summarize_report(resolved, data, include_shot_events, max_shot_events,
                              replay_tier, replay_start_sec, replay_end_sec, summary_only)
@@ -610,15 +621,22 @@ def _summarize_report(
     replay_start_sec: Optional[float], replay_end_sec: Optional[float],
     summary_only: bool = False,
 ) -> Dict[str, Any]:
-    meta = data.get("session_meta") or {}
+    meta = data.get("session_meta")
     if not isinstance(meta, dict):
-        meta = {}
+        return _error("缺失或无效的 session_meta")
+    if any(not isinstance(meta.get(key, ""), str) for key in ("scenario_name", "scenario_hash")):
+        return _error("无效的场景名称或哈希")
+    if "duration_sec" in meta and (type(meta["duration_sec"]) not in (int, float)
+                                   or not 0 <= meta["duration_sec"] <= sys.float_info.max):
+        return _error("无效的对局时长")
     heatmap = data.get("accuracy_heatmap") or {}
     if not isinstance(heatmap, dict):
         heatmap = {}
     tracking = data.get("tracking_analysis") or {}
     if not isinstance(tracking, dict):
         tracking = {}
+    if "applicable" in tracking and type(tracking["applicable"]) is not bool:
+        return _error("无效的跟靶适用标记")
     # 低速无增益/未折返是占位零；有四分位时均值零才是观测。
     gain = _safe_float(tracking.get("velocity_gain_mean"))
     quartiles = tracking.get("velocity_gain_p25_p75")
@@ -627,9 +645,16 @@ def _summarize_report(
     if not tracking.get("applicable") or (gain == 0 and not observed):
         gain = None
     reversal = _safe_float_or(tracking.get("reversal_reaction_latency_ms_avg"))
-    integrity = meta.get("integrity_check") or {}
+    integrity = meta.get("integrity_check", {})
     if not isinstance(integrity, dict):
-        integrity = {}
+        return _error("无效的 integrity_check")
+    for key in ("perf_file_matched", "incomplete_frame_data", "pause_detected"):
+        if key in integrity and type(integrity[key]) is not bool:
+            return _error(f"无效的对账标记 {key}")
+    for key in ("telemetry_shots_fired", "telemetry_shots_hit", "official_shots_fired", "official_shots_hit",
+                "opening_baseline_compensated_fired", "opening_baseline_compensated_hit"):
+        if key in integrity and (type(integrity[key]) is not int or not 0 <= integrity[key] <= 0xFFFFFFFF):
+            return _error(f"无效的对账计数 {key}")
     overall = data.get("overall_summary") or {}
     if not isinstance(overall, dict):
         overall = {}

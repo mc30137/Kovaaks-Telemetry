@@ -5,11 +5,7 @@ use crate::types::{FatigueSegment, ReactionTimeFunnelMs, WorldFrameSnapshot};
 
 /// 聚合 4 阶段反应时间漏斗（TTFM -> 主拉枪 -> 微调 -> 扳机确认 -> 总 TTFS）
 pub fn compute_reaction_funnel(flicks: &[AnalyzedShotFlick]) -> ReactionTimeFunnelMs {
-    if flicks.is_empty() {
-        return ReactionTimeFunnelMs::default();
-    }
-
-    let n = flicks.len() as f64;
+    let mut count = 0_usize;
     let mut ttfm_sum = 0.0_f64;
     let mut primary_sum = 0.0_f64;
     let mut micro_sum = 0.0_f64;
@@ -21,14 +17,29 @@ pub fn compute_reaction_funnel(flicks: &[AnalyzedShotFlick]) -> ReactionTimeFunn
         let primary = f.sub.primary_flick_ms as f64;
         let micro = f.sub.micro_corr_ms as f64;
         let trigger = f.sub.trigger_delay_ms as f64;
+        let total = ttfm + primary + micro + trigger;
+        // 四个阶段必须来自同一批可测的完整事件。
+        if !(total as f32).is_finite()
+            || ttfm < 0.0
+            || primary < 0.0
+            || micro < 0.0
+            || trigger < 0.0
+        {
+            continue;
+        }
 
+        count += 1;
         ttfm_sum += ttfm;
         primary_sum += primary;
         micro_sum += micro;
         trigger_sum += trigger;
-        total_sum += ttfm + primary + micro + trigger;
+        total_sum += total;
     }
 
+    if count == 0 {
+        return ReactionTimeFunnelMs::default();
+    }
+    let n = count as f64;
     ReactionTimeFunnelMs {
         ttfm_visual_confirmation_avg: (ttfm_sum / n) as f32,
         primary_flick_transit_avg: (primary_sum / n) as f32,
@@ -51,7 +62,7 @@ pub fn compute_fatigue_segments(
     let t_start_s = frames.first().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
     let t_end_s = frames.last().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
     let duration_s = (t_end_s - t_start_s).max(0.0);
-    if duration_s <= 1e-6 {
+    if !duration_s.is_finite() || duration_s <= 1e-6 {
         return Vec::new();
     }
 
@@ -78,6 +89,7 @@ pub fn compute_fatigue_segments(
         let mut shots_cnt = 0_usize;
         let mut hits_cnt = 0_usize;
         let mut ttfm_sum = 0.0_f64;
+        let mut ttfm_cnt = 0_usize;
         let mut ldlj_sum = 0.0_f64;
         let mut ldlj_cnt = 0_usize;
 
@@ -93,8 +105,11 @@ pub fn compute_fatigue_segments(
                 if f.shot.is_hit {
                     hits_cnt += 1;
                 }
-                ttfm_sum += f.sub.ttfm_ms as f64;
-                if let Some(val) = f.ldlj {
+                if f.sub.ttfm_ms.is_finite() && f.sub.ttfm_ms >= 0.0 {
+                    ttfm_sum += f.sub.ttfm_ms as f64;
+                    ttfm_cnt += 1;
+                }
+                if let Some(val) = f.ldlj.filter(|v| (*v as f32).is_finite()) {
                     ldlj_sum += val;
                     ldlj_cnt += 1;
                 }
@@ -116,7 +131,7 @@ pub fn compute_fatigue_segments(
                 t_s >= w_start && t_s < w_end
             };
             if in_window {
-                if let Some(ttk) = k.ttk_ms {
+                if let Some(ttk) = k.ttk_ms.filter(|v| v.is_finite() && *v >= 0.0) {
                     ttk_sum += ttk as f64;
                     ttk_cnt += 1;
                 }
@@ -136,7 +151,7 @@ pub fn compute_fatigue_segments(
             } else {
                 0.0
             },
-            ttfm_ms: (ttfm_sum / shots_cnt as f64) as f32,
+            ttfm_ms: (ttfm_sum / ttfm_cnt.max(1) as f64) as f32,
         });
     }
 
@@ -158,7 +173,7 @@ pub fn compute_beam_fatigue_segments(
     let t_start_s = frames.first().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
     let t_end_s = frames.last().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
     let duration_s = (t_end_s - t_start_s).max(0.0);
-    if duration_s <= 1e-6 {
+    if !duration_s.is_finite() || duration_s <= 1e-6 {
         return Vec::new();
     }
 

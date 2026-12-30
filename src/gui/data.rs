@@ -459,14 +459,110 @@ struct LightTargetSwitching {
 // 历史目录扫描、时间戳归一化与统计口径判定
 // ============================================================================
 
+const REPLAY_SUFFIX: &str = ".replay.json";
+
+fn replay_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().last_chunk::<{ REPLAY_SUFFIX.len() }>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(REPLAY_SUFFIX.as_bytes()))
+}
+
 // 与 coach_export/ledger.rs 一致。旧报告没有固定前缀、日期目录或版本号。
 fn is_report_candidate(path: &Path) -> bool {
     let Some(name) = path.file_name() else { return false };
-    const REPLAY: &[u8] = b".replay.json";
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         && !name.eq_ignore_ascii_case("manifest.json")
-        && !name.as_encoded_bytes().last_chunk::<{ REPLAY.len() }>()
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(REPLAY))
+        && !replay_name(name)
+}
+
+/// 只在一次扫描/合并内有效。不能随主报告命中缓存，侧车可独立创建或删除。
+#[derive(Default)]
+pub(crate) struct ReplaySnapshot {
+    dirs: HashMap<std::ffi::OsString, ReplayDirectory>,
+    scratch: String,
+    #[cfg(test)]
+    fallback_probes: usize,
+}
+
+#[derive(Default)]
+struct ReplayDirectory {
+    // ASCII 折叠仅用于筛选候选。拼写不完全相同仍由文件系统裁决大小写。
+    files: HashMap<String, String>,
+    non_ascii: bool,
+    incomplete: bool,
+}
+
+impl ReplayDirectory {
+    fn observe(&mut self, entry: &fs::DirEntry, name: &std::ffi::OsStr) {
+        if !replay_name(name) {
+            return;
+        }
+        let Some(name) = name.to_str() else {
+            self.incomplete = true;
+            return;
+        };
+        // DirEntry 不跟随链接，原来的 Path::is_file 会跟随。未知类型也回退。
+        let Ok(kind) = entry.file_type() else {
+            self.incomplete = true;
+            return;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if !entry.metadata().is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0) {
+                self.incomplete = true;
+                return;
+            }
+        }
+        if kind.is_file() {
+            self.non_ascii |= !name.is_ascii();
+            self.files.insert(name.to_ascii_lowercase(), name.to_owned());
+        } else if !kind.is_dir() {
+            self.incomplete = true;
+        }
+    }
+
+    fn read(parent: &Path) -> Self {
+        let mut dir = Self::default();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for item in entries {
+                let Ok(entry) = item else { dir.incomplete = true; break };
+                dir.observe(&entry, &entry.file_name());
+            }
+        } else {
+            dir.incomplete = true;
+        }
+        dir
+    }
+}
+
+impl ReplaySnapshot {
+    pub(super) fn has_companion(&mut self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else { return false };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+        let key = parent.as_os_str();
+        let dir = match self.dirs.get(key) {
+            Some(dir) => dir,
+            None => self.dirs.entry(key.to_owned()).or_insert_with(|| ReplayDirectory::read(parent)),
+        };
+        if !dir.incomplete {
+            if dir.files.is_empty() {
+                return false;
+            }
+            self.scratch.clear();
+            self.scratch.push_str(stem);
+            self.scratch.push_str(REPLAY_SUFFIX);
+            self.scratch.make_ascii_lowercase();
+            match dir.files.get(&self.scratch) {
+                Some(name) if name.strip_suffix(REPLAY_SUFFIX) == Some(stem) => return true,
+                None if !dir.non_ascii && stem.is_ascii() => return false,
+                _ => {}
+            }
+        }
+        #[cfg(test)]
+        { self.fallback_probes += 1; }
+        parent.join(format!("{stem}{REPLAY_SUFFIX}")).is_file()
+    }
 }
 
 type FileChange = (u128, SystemTime);
@@ -539,15 +635,22 @@ fn directory_changes(root: &Path) -> HashMap<std::ffi::OsString, FileChange> {
 fn visit_session_files(
     root: &Path,
     descend: bool,
-    cached: bool,
+    mut replays: Option<&mut ReplaySnapshot>,
     visit: &mut impl FnMut(PathBuf, ReportStamp),
 ) {
     let Ok(entries) = fs::read_dir(root) else { return };
+    let mut directory = ReplayDirectory::default();
     #[cfg(windows)]
     let mut changes = None;
-    for entry in entries.flatten() {
+    for item in entries {
+        let Ok(entry) = item else { directory.incomplete = true; continue };
         let path = entry.path();
         let candidate = is_report_candidate(&path);
+        if !candidate && replays.is_some() {
+            if let Some(name) = path.file_name() {
+                directory.observe(&entry, name);
+            }
+        }
         if !candidate && (!descend || entry.file_type().is_ok_and(|kind| kind.is_file())) {
             continue;
         }
@@ -559,10 +662,10 @@ fn visit_session_files(
             meta = target;
         }
         if descend && meta.is_dir() {
-            visit_session_files(&path, false, cached, visit);
+            visit_session_files(&path, false, replays.as_deref_mut(), visit);
         } else if meta.is_file() && candidate {
             #[cfg(windows)]
-            let change = if cached && !link {
+            let change = if replays.is_some() && !link {
                 changes.get_or_insert_with(|| directory_changes(root))
                     .get(path.file_name().unwrap()).copied()
             } else { None };
@@ -583,6 +686,9 @@ fn visit_session_files(
                 change,
             });
         }
+    }
+    if let Some(snapshot) = replays {
+        snapshot.dirs.insert(root.as_os_str().to_owned(), directory);
     }
 }
 
@@ -629,7 +735,13 @@ pub(crate) struct SessionScanCache {
 }
 
 impl SessionScanCache {
-    pub(crate) fn refresh(&mut self, root: &Path, save_dir: &Path, sessions: &mut Vec<SessionSummaryEntry>) {
+    pub(crate) fn refresh(
+        &mut self,
+        root: &Path,
+        save_dir: &Path,
+        sessions: &mut Vec<SessionSummaryEntry>,
+    ) -> ReplaySnapshot {
+        let mut replays = ReplaySnapshot::default();
         let now = SystemTime::now();
         let mut old: Vec<_> = std::mem::take(sessions).into_iter().map(Some).collect();
         let previous = std::mem::take(&mut self.reports);
@@ -640,7 +752,7 @@ impl SessionScanCache {
 
         let mut scan = |dir: &Path| {
             let before = sessions.len();
-            visit_session_files(dir, true, true, &mut |path, stamp| {
+            visit_session_files(dir, true, Some(&mut replays), &mut |path, stamp| {
                 let settled = stamp.settled(now);
                 let hit = previous.get(&path)
                     .filter(|c| settled && c.settled && c.stamp == stamp)
@@ -689,6 +801,7 @@ impl SessionScanCache {
         for (position, entry) in sessions.iter().enumerate() {
             self.reports.get_mut(&entry.path).unwrap().position = position;
         }
+        replays
     }
 
     /// 顺序、完整路径、枚举属性和报告内容均参与失效。签名仅用于本进程的代际比较。
@@ -1744,7 +1857,13 @@ pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool
 
 /// 新报告无有效增益样本时为 (0, None)；兼容旧报告只保存均值的情况。
 pub(crate) fn has_tracking_gain(t: &TrackingAnalysis) -> bool {
-    t.applicable && (t.velocity_gain_p25_p75.is_some() || t.velocity_gain_mean != 0.0)
+    t.applicable
+        && t.velocity_gain_mean.is_finite()
+        && t.velocity_gain_mean >= 0.0
+        && match t.velocity_gain_p25_p75 {
+            Some([lo, hi]) => lo >= 0.0 && lo <= hi && hi.is_finite(),
+            None => t.velocity_gain_mean != 0.0,
+        }
 }
 
 /// 扇区没有增益分位数。实测全零时所有增益样本均小于 0.85，低速缺测则两项都为零。
@@ -1808,6 +1927,15 @@ pub(crate) fn normalize_scenario_key(name: &str) -> String {
     }
 }
 
+/// 与 normalize_scenario_key 完全同口径。普通 ASCII 名匹配无需逐项分配字符串。
+pub(crate) fn scenario_key_matches(name: &str, key: &str) -> bool {
+    if name.is_ascii() && !name.contains("(Live Capture)") {
+        name.trim().eq_ignore_ascii_case(key)
+    } else {
+        normalize_scenario_key(name) == key
+    }
+}
+
 /// 解析合法的 `YYYY-MM-DD` 前缀（需满 10 字节且第 4/7 位为 `-`，其余为数字）
 fn parse_valid_day_str(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -1866,7 +1994,7 @@ pub(crate) fn filter_same_scenario_entries<'a>(
             if entry.is_synthetic || entry.is_empty_run {
                 return false;
             }
-            if normalize_scenario_key(&entry.scenario_name) != target_key {
+            if !scenario_key_matches(&entry.scenario_name, &target_key) {
                 return false;
             }
             match scope {
@@ -2175,24 +2303,31 @@ pub(crate) fn evidenced_accuracy(r: &AiCoachSessionReport) -> Option<f32> {
     (0.0..=100.0).contains(&pct).then_some(pct)
 }
 
+#[cfg(test)]
+pub(crate) fn aggregate_same_scenario_reports(
+    raw_reports: &[AiCoachSessionReport],
+    fallback_scenario_name: &str,
+) -> Option<AggregatedSessionView> {
+    aggregate_owned_reports(raw_reports.to_vec(), fallback_scenario_name)
+}
+
 /// 将同练习项目的多局 [`AiCoachSessionReport`] 合并为一份可用于所有分析 Tab 的聚合报告。
 ///
 /// 合并口径原则：
 /// 1. 仅对具备真实 3D 靶面坐标的局汇总 `accuracy_heatmap`，彻底屏蔽 `backfilled_rawinput_only_no_3d_target_pos` 的全零 `(0,0)` 污染；
 /// 2. 跟枪 / 光束局累加 `24×24` 停留密度网格（若混入旧版无网格跟枪局且含 3D `shot_events`，同步栅格化并累加），并置空 `shot_events` 以免堆积数万条光束 tick；
 /// 3. 点击 / 动态点射局按时序拼接 `shot_events` 并顺延 `t_ms`，使热力球、Fitts 散点与时序波形完整展示。
-pub(crate) fn aggregate_same_scenario_reports(
-    raw_reports: &[AiCoachSessionReport],
+fn aggregate_owned_reports(
+    raw_reports: Vec<AiCoachSessionReport>,
     fallback_scenario_name: &str,
 ) -> Option<AggregatedSessionView> {
     let mut reports: Vec<AiCoachSessionReport> = raw_reports
-        .iter()
+        .into_iter()
         .filter(|r| {
             !r.session_meta.integrity_check.analysis_unavailable_with_backfill(
                 is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system),
             )
         })
-        .cloned()
         .map(clean_report_for_aggregation)
         .collect();
     if reports.is_empty() {
@@ -2238,23 +2373,15 @@ pub(crate) fn aggregate_same_scenario_reports(
         fallback_scenario_name.to_string()
     };
 
-    let mut min_epoch = u64::MAX;
-    let mut max_epoch = 0_u64;
-    let mut date_start = String::new();
-    let mut date_end = String::new();
-    for r in &reports {
-        if let Some(ms) = parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc) {
-            let day = format_epoch_ms_date_local(ms);
-            if ms <= min_epoch {
-                min_epoch = ms;
-                date_start = day.clone();
-            }
-            if ms >= max_epoch {
-                max_epoch = ms;
-                date_end = day;
-            }
-        }
-    }
+    // 仍以实际可解析的主报告时间为准，只对首尾两个极值调用系统时区转换。
+    let mut epochs = reports.iter()
+        .filter_map(|r| parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc));
+    let (date_start, date_end) = if let Some(first) = epochs.next() {
+        let (lo, hi) = epochs.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        (format_epoch_ms_date_local(lo), format_epoch_ms_date_local(hi))
+    } else {
+        (String::new(), String::new())
+    };
 
     let mut total_duration = 0.0_f64;
     let mut fov_sum = 0.0_f64;
@@ -2349,7 +2476,6 @@ pub(crate) fn aggregate_same_scenario_reports(
     };
 
     let (accuracy_heatmap, valid_3d_runs) = aggregation::target_heatmap(&reports, is_beam_agg);
-    let shot_events = aggregation::chronological_shots(&reports, is_beam_agg);
     let (flick_kinetics, reaction_time_funnel_ms, directional_anisotropy_8way) = aggregation::flick_and_reaction(&reports);
     let tracking_analysis = aggregation::tracking(&reports);
     let (smoothness_and_mechanics, target_switching) = aggregation::mechanics_and_switching(&reports, is_beam_agg);
@@ -2396,7 +2522,8 @@ pub(crate) fn aggregate_same_scenario_reports(
         target_switching,
         directional_anisotropy_8way,
         intra_run_fatigue_segments,
-        shot_events,
+        // 其他统计全部读完后才取走事件，避免再克隆逐发字符串。
+        shot_events: aggregation::chronological_shots(&mut reports, is_beam_agg),
         is_beam_tracking_session: is_beam_agg,
         // 回填局参与官方对账，但不拼接其零坐标事件，汇总后的两个计数不能重跑单局启发式。
         beam_mode_resolved: true,
@@ -2419,6 +2546,30 @@ pub(crate) fn aggregate_same_scenario_reports(
     })
 }
 
+/// 回填只产生正值。路径重复时仍以第一条回填和第一条摘要为准。
+pub(crate) fn apply_aggregate_streaks(
+    sessions: &mut [SessionSummaryEntry],
+    backfilled: Vec<(PathBuf, f32)>,
+) {
+    if backfilled.is_empty() {
+        return;
+    }
+    let mut streaks = HashMap::with_capacity(backfilled.len());
+    for (path, streak) in backfilled {
+        streaks.entry(path).or_insert(streak);
+    }
+    for entry in sessions {
+        if let Some(streak) = streaks.remove(&entry.path) {
+            if entry.max_on_target_streak_ms <= 0.0 {
+                entry.max_on_target_streak_ms = streak;
+            }
+            if streaks.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
 /// 从磁盘批量读取同练习项目对局并聚合为 [`AggregatedSessionView`]
 ///
 /// 旧存档（`v1.2.2` 及更早）磁盘 JSON 上的 `tracking_analysis.max_on_target_streak_ms`
@@ -2430,55 +2581,102 @@ pub(crate) fn load_and_aggregate_same_scenario(
     scenario_name: &str,
     backfilled: &mut Vec<(PathBuf, f32)>,
 ) -> Option<AggregatedSessionView> {
+    // 仅主报告的读取、反序列化并行。按原顺序逐局处理侧车，避免并存多份回放，
+    // 也不改变回填顺序、最新局选择、逐发拼接或任何浮点归约的顺序。
     let mut reports = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if let Ok(raw) = fs::read_to_string(&entry.path) {
-            if let Ok(mut report) = serde_json::from_str::<AiCoachSessionReport>(&raw) {
-                // 历史摘要已缓存的值可直接回填，省去读侧车
-                if report.tracking_analysis.max_on_target_streak_ms <= 0.0
-                    && entry.max_on_target_streak_ms > 0.0
-                {
-                    report.tracking_analysis.max_on_target_streak_ms =
-                        entry.max_on_target_streak_ms;
+    let mut accept = |entry: &SessionSummaryEntry, mut report: AiCoachSessionReport| {
+        backfill_aggregate_report(entry, &mut report, backfilled);
+        reports.push(report);
+    };
+    let workers = if entries.len() < 64 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
+    if workers == 1 {
+        for (entry, report) in read_main_reports(entries) {
+            accept(entry, report);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            let (first, rest) = entries.split_at(entries.len().div_ceil(workers));
+            let jobs: Vec<_> = rest.chunks(first.len()).map(|chunk| {
+                let job = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || read_main_reports(chunk).collect::<Vec<_>>());
+                (chunk, job)
+            }).collect();
+            for (entry, report) in read_main_reports(first) {
+                accept(entry, report);
+            }
+            for (chunk, job) in jobs {
+                // 系统无法创建线程时，同步处理该分块，不丢局。
+                let batch = match job {
+                    Ok(handle) => handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                    Err(_) => read_main_reports(chunk).collect(),
+                };
+                for (entry, report) in batch {
+                    accept(entry, report);
                 }
-                let need_vel =
-                    report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
-                let need_streak = report.tracking_analysis.applicable
-                    && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
-                if need_vel || need_streak {
-                    let (replay_opt, _) =
-                        crate::gui::app::load_replay_sidecar(&entry.path, &report, UiLang::Zh);
-                    if need_vel {
-                        if let Some((avg_spd, max_spd)) =
-                            resolve_crosshair_angular_speed_deg_s(&report, replay_opt.as_ref())
-                        {
-                            report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
-                            report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
-                        }
-                    }
-                    if need_streak {
-                        if let Some(streak_ms) =
-                            resolve_max_on_target_streak_ms(&report, replay_opt.as_ref())
-                        {
-                            report.tracking_analysis.max_on_target_streak_ms = streak_ms;
-                            // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
-                            // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
-                            // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
-                            backfilled.push((entry.path.clone(), streak_ms));
-                        }
-                    }
-                }
-                reports.push(report);
+            }
+        });
+    }
+    aggregate_owned_reports(reports, scenario_name)
+}
+
+fn read_main_reports<'a>(
+    entries: &'a [&'a SessionSummaryEntry],
+) -> impl Iterator<Item = (&'a SessionSummaryEntry, AiCoachSessionReport)> {
+    entries.iter().filter_map(|&entry| {
+        let raw = fs::read_to_string(&entry.path).ok()?;
+        Some((entry, serde_json::from_str(&raw).ok()?))
+    })
+}
+
+fn backfill_aggregate_report(
+    entry: &SessionSummaryEntry,
+    report: &mut AiCoachSessionReport,
+    backfilled: &mut Vec<(PathBuf, f32)>,
+) {
+    // 历史摘要已缓存的值可直接回填，省去读侧车
+    if report.tracking_analysis.max_on_target_streak_ms <= 0.0
+        && entry.max_on_target_streak_ms > 0.0
+    {
+        report.tracking_analysis.max_on_target_streak_ms =
+            entry.max_on_target_streak_ms;
+    }
+    let need_vel =
+        report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
+    let need_streak = report.tracking_analysis.applicable
+        && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
+    if need_vel || need_streak {
+        let (replay_opt, _) =
+            crate::gui::app::load_replay_sidecar(&entry.path, report, UiLang::Zh);
+        if need_vel {
+            if let Some((avg_spd, max_spd)) =
+                resolve_crosshair_angular_speed_deg_s(report, replay_opt.as_ref())
+            {
+                report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
+                report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
+            }
+        }
+        if need_streak {
+            if let Some(streak_ms) =
+                resolve_max_on_target_streak_ms(report, replay_opt.as_ref())
+            {
+                report.tracking_analysis.max_on_target_streak_ms = streak_ms;
+                // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
+                // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
+                // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
+                backfilled.push((entry.path.clone(), streak_ms));
             }
         }
     }
-    aggregate_same_scenario_reports(&reports, scenario_name)
 }
 
 // 测试用无状态冷扫入口，用于对照增量扫描结果。
 #[cfg(test)]
 pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
-    visit_session_files(root, true, false, &mut |path, stamp| {
+    visit_session_files(root, true, None, &mut |path, stamp| {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
                 out.push(item);
@@ -2496,6 +2694,29 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w5_directory_batch_avoids_per_run_probes_and_rechecks_uncertain_paths() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kt-replay-batch-").unwrap();
+        let root = tmp.path();
+        let mut snapshot = ReplaySnapshot::default();
+        for d in 0..100 {
+            let dir = root.join(d.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("run_0.replay.json"), b"broken").unwrap();
+            for i in 0..100 {
+                let path = dir.join(format!("run_{i}.json"));
+                assert_eq!(snapshot.has_companion(&path), i == 0);
+            }
+        }
+        assert_eq!(snapshot.dirs.len(), 100);
+        assert_eq!(snapshot.fallback_probes, 0);
+        let dir = root.join("0");
+        snapshot.dirs.get_mut(dir.as_os_str()).unwrap().incomplete = true;
+        assert!(snapshot.has_companion(&dir.join("run_0.json")));
+        assert!(!snapshot.has_companion(&dir.join("run_1.json")));
+        assert_eq!(snapshot.fallback_probes, 2);
+    }
 
     /// 旧存档场景名回填：Tile / Cube / Box 必须识别为方块，SmoothBot 识别为胶囊，
     /// 1wall 系列是 Spheroid 靶，不得识别为方块；未知场景返回 None。

@@ -542,6 +542,11 @@ fn resolve_held_velocities(frames: &[WorldFrameSnapshot], samples: &mut [Tracked
             }) {
                 let b = &frames[next.frame_idx];
                 let dt = (next.t_ms - first.t_ms) * 1e-3;
+                // 极小的正毫秒差换算为秒后可能下溢。无有效差分时保留原观测。
+                if dt <= 0.0 {
+                    start = end;
+                    continue;
+                }
                 let rotation = |f: &WorldFrameSnapshot| (f64::from(f.cam_rot[0]), f64::from(f.cam_rot[1]));
                 if a.cam_pos != b.cam_pos || first.target_pos != next.target_pos {
                     aim = angular_velocity(rotation(a), rotation(b), dt);
@@ -550,6 +555,12 @@ fn resolve_held_velocities(frames: &[WorldFrameSnapshot], samples: &mut [Tracked
                         target_pitch_yaw_deg(b.cam_pos, next.target_pos),
                         dt,
                     );
+                    if !(target.0.hypot(target.1) as f32).is_finite()
+                        || !(aim.0.hypot(aim.1) as f32).is_finite()
+                    {
+                        start = end;
+                        continue;
+                    }
                 }
             }
             for s in &mut samples[start..end] {
@@ -566,7 +577,13 @@ pub fn analyze_tracking_with_heatmap(
     frames: &[WorldFrameSnapshot],
     kin: &KinematicsSeries,
 ) -> (TrackingAnalysis, Option<TrackingHeatmapGrid>) {
-    if frames.len() < 10 {
+    let nominal_ms = kin.dt_sec * 1000.0;
+    if frames.len() < 10
+        || kin.yaw_eff_vel_deg_s.len() < frames.len()
+        || kin.pitch_vel_deg_s.len() < frames.len()
+        || !(nominal_ms as f32).is_finite()
+        || nominal_ms <= 0.0
+    {
         return (TrackingAnalysis::default(), None);
     }
 
@@ -574,11 +591,10 @@ pub fn analyze_tracking_with_heatmap(
     let mut observed_ms = 0.0;
     let mut core_ms = 0.0;
     let mut on_target_ms = 0.0;
-    let nominal_ms = kin.dt_sec * 1000.0;
 
     for i in 0..frames.len() {
         let bots = active_bots(&frames[i]);
-        if bots.is_empty() {
+        if bots.is_empty() || !frames[i].timestamp_ms.is_finite() {
             continue;
         }
 
@@ -629,15 +645,22 @@ pub fn analyze_tracking_with_heatmap(
             (0.0, 0.0)
         };
 
+        // 非有限速度或无法以 f32 表示的角速度不能参与方向统计和增益门限。
+        if !(target_vx.hypot(target_vy) as f32).is_finite()
+            || !kin.yaw_eff_vel_deg_s[i].is_finite()
+            || !kin.pitch_vel_deg_s[i].is_finite()
+        {
+            continue;
+        }
         // 按每帧自身观测时间步长累计整局可观测时长；采样断档期间不计入瞄准证据
         let dt = frames
             .get(i + 1)
             .and_then(|f| continuous_interval_ms(&frames[i], f, nominal_ms))
             .unwrap_or(nominal_ms);
-        observed_ms += dt;
         let Some(proj) = project_aim_onto_bot(frames[i].cam_pos, frames[i].cam_rot, bot) else {
             continue;
         };
+        observed_ms += dt;
         if proj.r_norm <= 1.0 && best_ang < 90.0 {
             on_target_ms += dt;
             if proj.r_norm <= 0.65 {
@@ -675,7 +698,7 @@ pub fn analyze_tracking_with_heatmap(
         .filter(|s| s.target_vx_deg_s.hypot(s.target_vy_deg_s) >= 3.)
         .map(|s| s.dt_ms)
         .sum();
-    let applicable = moving_duration_ms >= 300.0;
+    let applicable = moving_duration_ms >= 300.0 && (observed_ms as f32).is_finite();
     if !applicable {
         return (
             TrackingAnalysis {

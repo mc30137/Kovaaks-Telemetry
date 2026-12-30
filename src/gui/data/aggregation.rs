@@ -230,28 +230,28 @@ pub(super) fn target_heatmap(reports: &[AiCoachSessionReport], is_beam_agg: bool
     (accuracy_heatmap, valid_3d_runs)
 }
 
-pub(super) fn chronological_shots(reports: &[AiCoachSessionReport], is_beam_agg: bool) -> Vec<crate::types::ShotEventRecord> {
+pub(super) fn chronological_shots(reports: &mut [AiCoachSessionReport], is_beam_agg: bool) -> Vec<crate::types::ShotEventRecord> {
     // 3. 拼接离散事件（跟枪光束局保持为空以免数万条逐 tick 污染图表）
     let mut shot_events = Vec::new();
     if !is_beam_agg {
+        shot_events.reserve_exact(reports.iter()
+            .filter(|r| !is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system))
+            .map(|r| r.shot_events.len())
+            .sum());
         let mut t_offset_ms = 0.0_f64;
         let mut next_id = 1_u32;
         for r in reports {
             if is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system) {
                 continue;
             }
-            for ev in &r.shot_events {
-                let mut cloned = ev.clone();
-                cloned.shot_id = next_id;
-                cloned.t_ms = ev.t_ms + t_offset_ms;
-                shot_events.push(cloned);
+            let mut max_ev_t = 0.0_f64;
+            for mut ev in std::mem::take(&mut r.shot_events) {
+                max_ev_t = max_ev_t.max(ev.t_ms);
+                ev.shot_id = next_id;
+                ev.t_ms += t_offset_ms;
+                shot_events.push(ev);
                 next_id = next_id.saturating_add(1);
             }
-            let max_ev_t = r
-                .shot_events
-                .iter()
-                .map(|s| s.t_ms)
-                .fold(0.0_f64, f64::max);
             let run_ms = (r.session_meta.duration_sec * 1000.0).max(max_ev_t + 500.0);
             t_offset_ms += run_ms;
         }

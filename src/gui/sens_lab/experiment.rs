@@ -4,6 +4,9 @@ use super::{CachedSensRun, SensBucketMetrics, CLUSTER_TOL_CM};
 pub(super) const CLUSTER_VERSION: u8 = 2;
 
 pub(super) fn within(a: f64, b: f64) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
     // Reports store cm as f32. Also accept the nearest representable boundary
     // (e.g. 10.35f32), without widening the tolerance for arbitrary f64 inputs.
     let delta = a - b;
@@ -22,7 +25,10 @@ impl CachedSensRun {
         if self.accel_suspected {return true;}
         self.calibration.as_ref().is_some_and(|s| {
             let measured = s.empirical_cm_per_360;
-            measured.is_finite() && measured > 1.0 &&
+            if !measured.is_finite() || !s.cm_per_360.is_finite() || !s.empirical_yaw_r2.is_finite() {
+                return true;
+            }
+            measured > 1.0 &&
                 ((s.cm_per_360 > 1.0 && (measured-s.cm_per_360).abs() > 0.05*s.cm_per_360)
                 || (s.empirical_yaw_r2 > 0.0 && s.empirical_yaw_r2 < 0.94)
                 || (!(1.0 < s.cm_per_360 && s.cm_per_360 < 250.0) && !(0.94..=1.0).contains(&s.empirical_yaw_r2)))

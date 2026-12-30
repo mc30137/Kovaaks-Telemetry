@@ -69,7 +69,7 @@ const KILL_MERGE_WINDOW_MS: i64 = 16;
 /// 角度量化：度 → 0.01 度定点 i16，并按给定半量程钳制（Pitch ±90°，Yaw ±180°）。
 #[inline]
 pub fn quantize_angle(deg: f32, half_range_deg: f32) -> i16 {
-    if !deg.is_finite() {
+    if !deg.is_finite() || !half_range_deg.is_finite() || half_range_deg <= 0.0 {
         return 0;
     }
     let limit = (half_range_deg * 100.0).round();
@@ -233,6 +233,13 @@ fn push_replay_frame(
     }
 }
 
+#[derive(Default)]
+struct ReplayOptions {
+    target_duration_ms: Option<u32>,
+    opening_baseline: (u32, u32),
+    trim_head_ms: u32,
+}
+
 /// 把帧窗外推为 125 Hz 回放数据（纯函数，不触碰磁盘）。
 ///
 /// # 参数
@@ -244,17 +251,30 @@ fn push_replay_frame(
 ///   只保留击杀刻度。
 ///
 /// # 返回
-/// 帧数不足 2 或时长非正时返回 `None`（这类回合本身也不会导出主报告）。
+/// 抽取后不足两帧、时长非正、时钟异常或目标尺寸非有限时返回 `None`。
 pub fn build_session_replay(
     frames: &[WorldFrameSnapshot],
     scenario_name: &str,
     session_start_utc_ms: i64,
     is_beam_tracking_session: bool,
 ) -> Option<SessionReplayData> {
-    if frames.len() < 2 {
-        return None;
-    }
-    if frames.last()?.timestamp_ms <= 0.0 {
+    build_replay(
+        frames,
+        scenario_name,
+        session_start_utc_ms,
+        is_beam_tracking_session,
+        ReplayOptions::default(),
+    )
+}
+
+fn build_replay(
+    frames: &[WorldFrameSnapshot],
+    scenario_name: &str,
+    session_start_utc_ms: i64,
+    is_beam_tracking_session: bool,
+    options: ReplayOptions,
+) -> Option<SessionReplayData> {
+    if frames.len() < 2 || session_start_utc_ms < 0 {
         return None;
     }
 
@@ -276,14 +296,20 @@ pub fn build_session_replay(
     let mut last_primary: u16 = 0;
     let mut last_cam_rot: Option<(i16, i16)> = None;
 
+    let mut previous_ms = 0.0;
     for frame in frames {
+        let t_ms = frame.timestamp_ms;
+        // 抽帧之前检查原始时钟，防止 NaN、倒退或越界时间被强转成伪锚点。
+        if !(previous_ms..=u32::MAX as f64).contains(&t_ms) {
+            return None;
+        }
+        previous_ms = t_ms;
         let n_bots = (frame.active_bots_count as usize).min(frame.bots.len());
         // 与环形缓冲入帧门槛一致：无存活靶标的菜单帧不入回放
         if n_bots == 0 {
             continue;
         }
-        let t_ms = frame.timestamp_ms;
-        let target_t_ms = t_ms.max(0.0).round().clamp(0.0, u32::MAX as f64) as u32;
+        let target_t_ms = t_ms.round() as u32;
         if let Some(prev_t) = last_record_t {
             if t_ms - prev_t < DEFAULT_REPLAY_INTERVAL_MS as f64 {
                 continue;
@@ -318,6 +344,12 @@ pub fn build_session_replay(
         last_record_t = Some(t_ms);
 
         let bots = &frame.bots[..n_bots];
+        if bots
+            .iter()
+            .any(|b| !b.radius.is_finite() || !b.half_height.is_finite())
+        {
+            return None;
+        }
 
         // 1) 存活集合（升序去重，便于跨帧比较）
         let mut alive: Vec<u16> = bots.iter().filter_map(|b| alloc.uid_for(b)).collect();
@@ -334,12 +366,11 @@ pub fn build_session_replay(
                 continue;
             };
             let pos = quantize_cm(bot.pos);
-            let dx =
-                (pos[0] - meta.anchor_pos_cm[0]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let dy =
-                (pos[1] - meta.anchor_pos_cm[1]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let dz =
-                (pos[2] - meta.anchor_pos_cm[2]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let [dx, dy, dz] = std::array::from_fn(|i| {
+                pos[i]
+                    .saturating_sub(meta.anchor_pos_cm[i])
+                    .clamp(i16::MIN as i32, i16::MAX as i32) as i16
+            });
 
             let prev_d = last_reported_delta.get(&uid).copied().unwrap_or([0, 0, 0]);
             let diff_max = (dx as i32 - prev_d[0] as i32)
@@ -371,14 +402,14 @@ pub fn build_session_replay(
         let need_cam_key = match last_cam {
             None => true,
             Some(prev) => {
-                let dx = (prev[0] - cam[0]) as f32;
-                let dy = (prev[1] - cam[1]) as f32;
-                let dz = (prev[2] - cam[2]) as f32;
+                let dx = prev[0].abs_diff(cam[0]) as f32;
+                let dy = prev[1].abs_diff(cam[1]) as f32;
+                let dz = prev[2].abs_diff(cam[2]) as f32;
                 (dx * dx + dy * dy + dz * dz).sqrt() > CAMERA_MOVE_THRESHOLD_CM
             }
         };
         if need_cam_key {
-            cam_keys.push((t_ms.max(0.0).round() as u32, cam));
+            cam_keys.push((if last_cam.is_none() { 0 } else { target_t_ms }, cam));
             last_cam = Some(cam);
         }
 
@@ -407,12 +438,27 @@ pub fn build_session_replay(
         last_cam_rot = Some((cur_pitch, cur_yaw));
     }
 
-    if out_frames.is_empty() {
+    if out_frames.len() < 2 || emitted_t_ms == 0 {
         return None;
     }
 
+    // 补尾使用原始时间轴，且同样受帧数上限约束。空增量沿用上一帧状态。
+    if let Some(target) = options.target_duration_ms.filter(|&t| t >= 500) {
+        let gap = target.saturating_sub(emitted_t_ms);
+        if (1..=2_000).contains(&gap) {
+            let (pitch, yaw) = last_cam_rot?;
+            push_replay_frame(
+                &mut out_frames,
+                ReplayFrameTuple(gap as u16, pitch, yaw, last_primary, Vec::new(), Vec::new()),
+                &mut front_alive,
+                &mut front_delta,
+                &mut truncated_window,
+            );
+            emitted_t_ms = target;
+        }
+    }
+
     // 若发生过环形截断，新队首帧作为窗口 0ms 起点，并计算被裁掉的时间偏移以对齐事件与相机关键帧
-    let mut trimmed_prefix_ms: u32 = 0;
     if truncated_window {
         if let Some(front) = out_frames.front_mut() {
             front.0 = 0;
@@ -427,25 +473,10 @@ pub fn build_session_replay(
                 }
             }
         }
-        let retained_sum: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
-        if let Some(last_t) = last_record_t {
-            let total_ms = last_t.max(0.0).round() as u32;
-            trimmed_prefix_ms = total_ms.saturating_sub(retained_sum);
-        }
     }
 
-    let mut duration_ms: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
-    if !truncated_window {
-        if let (Some(expected), Some(last)) = (last_record_t, out_frames.back_mut()) {
-            let expected = expected.max(0.0).round() as i64;
-            let diff = expected - duration_ms as i64;
-            if diff != 0 {
-                let adjusted = (last.0 as i64 + diff).clamp(0, u16::MAX as i64) as u16;
-                last.0 = adjusted;
-                duration_ms = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
-            }
-        }
-    }
+    let duration_ms: u32 = out_frames.iter().map(|f| u32::from(f.dt_ms())).sum();
+    let trimmed_prefix_ms = emitted_t_ms.checked_sub(duration_ms)?;
     if duration_ms == 0 {
         return None;
     }
@@ -471,6 +502,8 @@ pub fn build_session_replay(
         }
         cam_keys = shifted_cams;
     }
+    // 先去掉窗口外事件，否则已经裁掉的开火会挤占可见窗口的事件配额。
+    let mut events = cap_events(events);
     for e in &mut events {
         e.t_offset_ms = e.t_offset_ms.min(duration_ms);
     }
@@ -483,8 +516,8 @@ pub fn build_session_replay(
         frames,
         session_start_utc_ms,
         is_beam_tracking_session,
-        (0, 0),
-        0,
+        options.opening_baseline,
+        options.trim_head_ms,
     );
 
     Some(SessionReplayData {
@@ -509,7 +542,7 @@ pub fn build_session_replay(
 ///
 /// 不受 `MAX_REPLAY_FRAMES`（160 s）或 `MAX_REPLAY_EVENTS`（1,200）截断策略影响，
 /// 也不持久化原始武器实例内存地址；`LocalCountSegment.base_fired / base_hit`
-/// **严格不含 `opening_baseline`**。
+/// **严格不含 `opening_baseline`**。时钟异常、段号或累计计数越界时省略该可选流。
 pub fn build_local_count_timeline(
     frames: &[WorldFrameSnapshot],
     session_start_utc_ms: i64,
@@ -517,25 +550,21 @@ pub fn build_local_count_timeline(
     opening_baseline: (u32, u32),
     trim_head_ms: u32,
 ) -> Option<LocalCountTimeline> {
-    if frames.is_empty() {
+    let t0 = frames.first()?.timestamp_ms;
+    let span = frames.last()?.timestamp_ms - t0;
+    if session_start_utc_ms < 0 || t0 < 0.0 || !(0.0..=u32::MAX as f64).contains(&span) {
         return None;
     }
-    let t0 = frames[0].timestamp_ms;
-    let rel_ms = |t: f64| -> u32 {
-        if !t.is_finite() {
-            0
-        } else {
-            (t - t0).max(0.0).round() as u32
-        }
-    };
-    let duration_ms = rel_ms(frames.last()?.timestamp_ms);
+    let rel_ms = |t: f64| (t - t0).round() as u32;
+    let duration_ms = span.round() as u32;
 
     let mut max_frame_dt_ms: u16 = 0;
     for pair in frames.windows(2) {
-        let dt = (pair[1].timestamp_ms - pair[0].timestamp_ms).max(0.0);
-        if dt.is_finite() {
-            max_frame_dt_ms = max_frame_dt_ms.max(dt.round().min(u16::MAX as f64) as u16);
+        let dt = pair[1].timestamp_ms - pair[0].timestamp_ms;
+        if !dt.is_finite() || dt < 0.0 {
+            return None;
         }
+        max_frame_dt_ms = max_frame_dt_ms.max(dt.round() as u16);
     }
 
     // 完整未截断的本地击杀时间戳，供 Tier 1 击杀对钟。
@@ -609,7 +638,6 @@ pub fn build_local_count_timeline(
     const HEARTBEAT_MS: u32 = 1_000;
 
     let mut open_seg: Option<OpenSeg> = None;
-    let mut next_seg_id: u16 = 0;
     let mut completed_fired: u32 = 0;
     let mut completed_hit: u32 = 0;
     let mut first_live_ms: Option<u32> = None;
@@ -620,13 +648,15 @@ pub fn build_local_count_timeline(
     let close_seg = |open_seg: &mut Option<OpenSeg>,
                      segments: &mut Vec<LocalCountSegment>,
                      completed_fired: &mut u32,
-                     completed_hit: &mut u32| {
+                     completed_hit: &mut u32| -> Option<()> {
         if let Some(seg) = open_seg.take() {
             let (finished, df, dh) = seg.finish();
-            *completed_fired = completed_fired.saturating_add(df);
-            *completed_hit = completed_hit.saturating_add(dh);
+            // 消费端按段复算总数，饱和截断会让基线与可见增量矛盾。
+            *completed_fired = completed_fired.checked_add(df)?;
+            *completed_hit = completed_hit.checked_add(dh)?;
             segments.push(finished);
         }
+        Some(())
     };
 
     for (i, f) in frames.iter().enumerate() {
@@ -646,7 +676,7 @@ pub fn build_local_count_timeline(
                 &mut segments,
                 &mut completed_fired,
                 &mut completed_hit,
-            );
+            )?;
             if let Some((_, end)) = active_invalid.as_mut() {
                 *end = (*end).max(t);
             } else {
@@ -667,7 +697,7 @@ pub fn build_local_count_timeline(
                 &mut segments,
                 &mut completed_fired,
                 &mut completed_hit,
-            );
+            )?;
             let start = last_live_ms.unwrap_or(t);
             if let Some((_, inv_end)) = active_invalid.as_mut() {
                 *inv_end = (*inv_end).max(t);
@@ -727,11 +757,9 @@ pub fn build_local_count_timeline(
                 &mut segments,
                 &mut completed_fired,
                 &mut completed_hit,
-            );
-            let seg_id = next_seg_id;
-            next_seg_id = next_seg_id.saturating_add(1);
+            )?;
             let mut seg = OpenSeg {
-                segment_id: seg_id,
+                segment_id: u16::try_from(segments.len()).ok()?,
                 start_ms: t,
                 last_live_ms: t,
                 // base_fired / base_hit 严格不含 opening_baseline
@@ -796,7 +824,7 @@ pub fn build_local_count_timeline(
         &mut segments,
         &mut completed_fired,
         &mut completed_hit,
-    );
+    )?;
 
     Some(LocalCountTimeline {
         schema_version: COUNT_TIMELINE_SCHEMA_VERSION,
@@ -812,8 +840,8 @@ pub fn build_local_count_timeline(
             session_start_utc_ms,
             trim_head_ms,
             kill_timestamps_ms,
-            total_fired: opening_baseline.0.saturating_add(completed_fired),
-            total_hit: opening_baseline.1.saturating_add(completed_hit),
+            total_fired: opening_baseline.0.checked_add(completed_fired)?,
+            total_hit: opening_baseline.1.checked_add(completed_hit)?,
             max_frame_dt_ms,
         },
         segments,
@@ -980,7 +1008,7 @@ fn build_combat_events(
     }
 
     events.sort_by_key(|e| e.t_offset_ms);
-    cap_events(events)
+    events
 }
 
 /// 归一化靶面偏移（`u_norm`，以该目标半径为单位）→ 毫米级整数偏移。
@@ -1031,6 +1059,14 @@ fn cap_events(events: Vec<ReplayCombatEvent>) -> Vec<ReplayCombatEvent> {
 
 /// 把 [`SessionReplayData`] 序列化为紧凑 JSON 字符串（无缩进）。
 pub fn to_compact_json(replay: &SessionReplayData) -> Option<String> {
+    // serde_json 会把非有限值写成 null，必填的 f32 几何字段将无法读回。
+    if replay
+        .target_catalog
+        .iter()
+        .any(|m| !m.radius_cm.is_finite() || !m.half_height_cm.is_finite())
+    {
+        return None;
+    }
     serde_json::to_string(replay).ok()
 }
 
@@ -1052,7 +1088,7 @@ pub fn build_replay_json(
 
 /// 与 [`build_replay_json`] 相同，但可传入 `.perf` 官方时长用于**尾部补齐**：
 /// 帧窗若因开局挂载/结算轮询早停而短于官方时长（实测 −80…−192ms），
-/// 复制最后一帧并延长其 `dt_ms`，保证侧车 `duration_ms` 与官方时长严格一致（±0ms）；
+/// 保持最后一帧状态，保证 `source_start_ms + duration_ms` 与官方终点一致；
 /// 补长上限 2s，避免异常 `.perf` 把时间轴拉爆。
 pub fn build_replay_json_with_target_duration(
     frames: &[WorldFrameSnapshot],
@@ -1061,14 +1097,18 @@ pub fn build_replay_json_with_target_duration(
     is_beam_tracking_session: bool,
     target_duration_ms: Option<u32>,
 ) -> Option<(String, usize)> {
-    let mut replay = build_session_replay(
+    let replay = build_replay(
         frames,
         scenario_name,
         session_start_utc_ms,
         is_beam_tracking_session,
+        ReplayOptions {
+            target_duration_ms,
+            ..Default::default()
+        },
     )?;
 
-    finish_replay_json(&mut replay, target_duration_ms)
+    finish_replay_json(&replay)
 }
 
 /// 生产导出入口：在序列化前按同局报告核对击杀，并附带未截断的稀疏计数流。
@@ -1087,12 +1127,18 @@ pub fn build_replay_json_for_report_with_trim(
     session_start_utc_ms: i64,
     trim_head_ms: u32,
 ) -> Option<(String, usize)> {
-    let mut replay = build_session_replay(
-        frames,
-        &report.session_meta.scenario_name,
-        session_start_utc_ms,
-        report.is_beam_tracking_session,
-    )?;
+    // 独立录制允许空场景名，但关联主报告必须有场景名和一致的起点。
+    if report.session_meta.scenario_name.trim().is_empty() {
+        return None;
+    }
+    // 无时间戳的旧报告沿用调用方墙钟。存在报告时间时与侧车读取端逐毫秒一致。
+    let timestamp = &report.session_meta.timestamp_utc;
+    if !timestamp.is_empty()
+        && crate::timestamp::parse_report_epoch_ms(timestamp)?
+            != u64::try_from(session_start_utc_ms).ok()?
+    {
+        return None;
+    }
     let ic = &report.session_meta.integrity_check;
     let opening_baseline = if ic.perf_file_matched || ic.official_shots_fired > 0 {
         crate::exporter::ai_coach_schema::compute_opening_baseline_counts(
@@ -1104,42 +1150,28 @@ pub fn build_replay_json_for_report_with_trim(
     } else {
         (0, 0)
     };
-    replay.count_timeline = build_local_count_timeline(
+    let mut replay = build_replay(
         frames,
+        &report.session_meta.scenario_name,
         session_start_utc_ms,
         report.is_beam_tracking_session,
-        opening_baseline,
-        trim_head_ms,
-    );
+        ReplayOptions {
+            target_duration_ms: Some((report.session_meta.duration_sec * 1000.0).round() as u32),
+            opening_baseline,
+            trim_head_ms,
+        },
+    )?;
     if let Some(timeline) = replay.count_timeline.as_mut() {
         reconcile_verified_opening_delta(timeline, frames, ic);
     }
     crate::replay_events::reconcile(&mut replay, report);
-    finish_replay_json(
-        &mut replay,
-        Some((report.session_meta.duration_sec * 1000.0).round() as u32),
-    )
+    finish_replay_json(&replay)
 }
 
-fn finish_replay_json(
-    replay: &mut SessionReplayData,
-    target_duration_ms: Option<u32>,
-) -> Option<(String, usize)> {
-    if let Some(target) = target_duration_ms.filter(|d| *d >= 500) {
-        let current: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
-        if current < target && target - current <= 2_000 {
-            if let Some(mut last) = replay.frames.last().cloned() {
-                let gap = target - current;
-                // 追加帧从「上一帧时间」走到官方终点，因此新帧 dt 就是 gap，而不是旧 dt + gap。
-                last.0 = gap.min(u16::MAX as u32) as u16;
-                replay.frames.push(last);
-                replay.duration_ms = target;
-            }
-        }
-    }
-
+fn finish_replay_json(replay: &SessionReplayData) -> Option<(String, usize)> {
     let json = to_compact_json(replay)?;
-    Some((json.clone(), json.len()))
+    let bytes = json.len();
+    Some((json, bytes))
 }
 
 #[cfg(test)]

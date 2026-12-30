@@ -79,7 +79,7 @@ pub fn build_objective_ai_sensitivity_packet(
     md.push_str(&format!(
         "- **八方向极坐标薄弱象限**: {}\n",
         if hw.weakest_octant_summary.trim().is_empty() {
-            "样本不足（共需至少 30 发，且至少两个方向达到样本要求）".to_string()
+            "样本不足或最低命中率并列，无法确定单一薄弱方向（共需至少 30 发，且至少两个方向达到样本要求）".to_string()
         } else {
             hw.weakest_octant_summary.trim().to_string()
         }

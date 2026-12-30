@@ -36,8 +36,13 @@ pub fn unwrap_yaw_angles(frames: &[WorldFrameSnapshot]) -> Vec<f64> {
     let mut acc = frames[0].cam_rot[1] as f64;
     unwrapped.push(acc);
     for i in 1..frames.len() {
-        let delta = wrap_angle_deg(frames[i].cam_rot[1] as f64 - frames[i - 1].cam_rot[1] as f64);
-        acc += delta;
+        let yaw = frames[i].cam_rot[1] as f64;
+        // 缺测之后重新起算，否则单个 NaN 会污染余下整局。
+        if acc.is_finite() {
+            acc += wrap_angle_deg(yaw - frames[i - 1].cam_rot[1] as f64);
+        } else {
+            acc = yaw;
+        }
         unwrapped.push(acc);
     }
     unwrapped
@@ -149,7 +154,14 @@ pub(crate) fn continuous_interval_ms(
     nominal_ms: f64,
 ) -> Option<f64> {
     let dt = next.timestamp_ms - prev.timestamp_ms;
-    (!next.capture_gap && dt > 0.0 && dt <= 5.0 * nominal_ms).then_some(dt)
+    (!next.capture_gap
+        && dt > 0.0
+        && dt <= 5.0 * nominal_ms
+        && prev.cam_rot[0].is_finite()
+        && prev.cam_rot[1].is_finite()
+        && next.cam_rot[0].is_finite()
+        && next.cam_rot[1].is_finite())
+    .then_some(dt)
 }
 
 /// 完整计算对局逐帧运动学（解缠绕 + 5点 SG 平滑求导：角速度、角加速度、Jerk）
@@ -240,7 +252,11 @@ pub fn compute_kinematics(frames: &[WorldFrameSnapshot]) -> KinematicsSeries {
 /// 计算区间 [start_idx, end_idx] 的无量纲对数加加速度（LDLJ, Balasubramanian 2015）：
 /// LDLJ = -ln( (D^3 / v_peak^2) * ∫ ||j(t)||^2 dt )
 pub fn compute_ldlj(kin: &KinematicsSeries, start_idx: usize, end_idx: usize) -> Option<f64> {
-    if end_idx <= start_idx + 2 || end_idx >= kin.timestamps_ms.len() {
+    if end_idx.saturating_sub(start_idx) <= 2
+        || end_idx >= kin.timestamps_ms.len()
+        || end_idx >= kin.angular_speed_deg_s.len()
+        || end_idx >= kin.angular_jerk_deg_s3.len()
+    {
         return None;
     }
     let duration_s = (kin.timestamps_ms[end_idx] - kin.timestamps_ms[start_idx]) * 1e-3;
@@ -255,6 +271,9 @@ pub fn compute_ldlj(kin: &KinematicsSeries, start_idx: usize, end_idx: usize) ->
         .take(end_idx + 1)
         .skip(start_idx)
     {
+        if !speed.is_finite() {
+            return None;
+        }
         if speed > v_peak {
             v_peak = speed;
         }
@@ -266,7 +285,11 @@ pub fn compute_ldlj(kin: &KinematicsSeries, start_idx: usize, end_idx: usize) ->
     // 梯形数值积分 ∫ ||j(t)||^2 dt
     let mut jerk_sq_integral = 0.0_f64;
     for i in start_idx..end_idx {
-        let dt = ((kin.timestamps_ms[i + 1] - kin.timestamps_ms[i]) * 1e-3).max(0.0);
+        let dt = (kin.timestamps_ms[i + 1] - kin.timestamps_ms[i]) * 1e-3;
+        if !dt.is_finite() {
+            return None;
+        }
+        let dt = dt.max(0.0);
         let j0_sq = kin.angular_jerk_deg_s3[i] * kin.angular_jerk_deg_s3[i];
         let j1_sq = kin.angular_jerk_deg_s3[i + 1] * kin.angular_jerk_deg_s3[i + 1];
         jerk_sq_integral += 0.5 * (j0_sq + j1_sq) * dt;
@@ -355,7 +378,7 @@ pub(crate) fn tremor_ratio_for_axes(axes: &[(&[f64], f64)], sampling_rate_hz: f6
         }
     }
 
-    if power_0_5_25 <= 1e-12 {
+    if !power_0_5_25.is_finite() || power_0_5_25 <= 1e-12 {
         0.0
     } else {
         (power_8_25 / power_0_5_25).clamp(0.0, 1.0) as f32

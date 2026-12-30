@@ -2308,7 +2308,8 @@ mod rating_engine_isolation {
         "tension_index", "segment_tension", "hand_tension", "sweet_spot", "optimal_cm",
         "optimal_cm_per_360", "recommended_band_cm", "kinematic_loss", "pivot_fault_detected",
         "quad_a", "quad_b", "quad_c", "sens_recommendation", "score_preview",
-        "local_score_preview",
+        "local_score_preview", "next_probe_cm", "has_sweet_spot", "confidence_interval_cm",
+        "valid_fit_ratio", "leave_one_out_shift_pct",
         "score_items", "coach_feedback", "recommended_sens", "next_session_goal",
         "local_insights", "in_app_score", "评分", "甜点", "推荐",
     ];
@@ -2509,9 +2510,28 @@ mod rating_engine_isolation {
         assert_eq!(serde_json::to_value(typed).unwrap(), original);
     }
 
-    // This additional adversarial case bypasses the typed report writer. Unlike
-    // shot_events, fatigue segments are copied directly out of the raw Value.
-    // Keep a runnable reproducer until the export implementation can be changed.
+    #[test]
+    fn w6_raw_extensions_cannot_change_any_objective_tier() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-objective-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Tile Frenzy");
+        fixture(&entry);
+        let mut raw = read(&entry.path);
+        raw["session_meta"].as_object_mut().unwrap().remove("scenario_budget_sec");
+        raw["session_meta"]["sensitivity"]["horizontal_sens"] = serde_json::json!(0.35);
+        fs::write(&entry.path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let clean = exports(tmp.path(), &entry);
+        assert!(clean[0]["session_meta"].get("scenario_budget_sec").is_none());
+        assert_eq!(clean[0]["session_meta"]["sensitivity"]["horizontal_sens"], 0.35);
+        raw["next_probe_cm"] = serde_json::json!(44.);
+        raw["session_meta"]["sensitivity"]["has_sweet_spot"] = Value::Bool(true);
+        raw["intra_run_fatigue_segments"][0]["local_model"] = serde_json::json!([
+            {"confidence_interval_cm":[33,35], "axes":[{"score":99}], "memo":"V2_INJECTED"}
+        ]);
+        fs::write(&entry.path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(exports(tmp.path(), &entry), clean);
+        assert_eq!(read(&entry.path), raw);
+    }
+
     #[test]
     fn e07_raw_fatigue_extension_must_not_bypass_the_report_dto() {
         let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-rating-raw-").unwrap();

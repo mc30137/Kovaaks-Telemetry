@@ -1183,6 +1183,79 @@ fn settings(cms:&[f64])->Vec<CachedSensRun>{
 }
 
 #[test]
+fn w6_small_samples_and_flat_large_history_never_suggest_a_valley() {
+    let runs = settings(&[40.; 2]);
+    for n in 0..=2 {
+        let e = experiment(&runs[..n], None);
+        let m = estimate(&e, TacticalFlick, 40.);
+        assert_abstained(&m);
+        assert_eq!(m.progress, vec![(n, n.saturating_sub(1))]);
+        assert_eq!(m.next_probe_cm, None);
+    }
+    let steps = [32., 36., 40., 44., 48.];
+    let runs = settings(&steps.repeat(2001));
+    let exp = experiment(&runs, None);
+    let m = estimate(&exp, TacticalFlick, 40.);
+    assert_eq!(m.evidence.scored_runs, 10_000);
+    assert_eq!(m.evidence.status, Status::Explore);
+    assert_abstained(&m);
+    assert!(m.next_probe_cm.is_none());
+    let d = diagnosis::describe(&m, &exp.buckets, 40.);
+    assert_eq!(d.level, SilentSensVerdictLevel::InsufficientData);
+    assert_eq!(d.action_zh, m.reason.0);
+}
+
+#[test]
+fn w6_missing_gain_cannot_be_displayed_as_measured_zero() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("sens-missing-").unwrap();
+    let entry = &round_sessions(dir.path())[0];
+    let mut report: AiCoachSessionReport = serde_json::from_slice(&fs::read(&entry.path).unwrap()).unwrap();
+    report.tracking_analysis.applicable = true;
+    for (gain, quartiles) in [
+        (f32::NAN, None), (f32::INFINITY, None), (0., Some([0., f32::NAN])),
+    ] {
+        report.tracking_analysis.velocity_gain_mean = gain;
+        report.tracking_analysis.velocity_gain_p25_p75 = quartiles;
+        let run = extract_sens_run_from_report(entry, &report).unwrap();
+        let exp = Experiment::new(&[&run; 3], None);
+        let b = &exp.buckets[0];
+        assert_eq!(b.tracking_gain_runs, 0);
+        assert!(b.tracking_summary().starts_with("— /"));
+        let m = estimate(&exp, PureTracking, b.cm_per_360);
+        assert_abstained(&m);
+        assert_eq!(m.next_probe_cm, None);
+    }
+}
+
+#[test]
+fn w6_tied_or_invalid_sectors_have_no_unique_weakest_direction() {
+    let mut run = CachedSensRun {
+        octant_counts: [20; 8], octant_hits: [10.; 8], ..Default::default()
+    };
+    assert!(summarize_weakest_octant(&[&run]).is_empty());
+    run.octant_hits = [5., 5., 10., 10., 10., 10., 10., 10.];
+    assert!(summarize_weakest_octant(&[&run]).is_empty());
+    run.octant_hits = [f32::NAN; 8];
+    run.octant_hits[0] = 5.;
+    assert!(summarize_weakest_octant(&[&run]).is_empty());
+}
+
+#[test]
+fn w6_nonfinite_physical_values_do_not_match_or_confirm() {
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(!experiment::within(40., bad));
+        assert_eq!(experiment::nearest(bad, &[40.]), None);
+        let mut runs = convex(6);
+        let s = runs[0].calibration.as_mut().unwrap();
+        s.empirical_cm_per_360 = s.cm_per_360;
+        s.empirical_yaw_r2 = bad as f32;
+        let m = formal(&runs);
+        assert_abstained(&m);
+        assert!(m.reason.0.contains("校准") && m.next_probe_cm.is_none() && !m.allow_practice);
+    }
+}
+
+#[test]
 fn s01_inclusive_boundary_and_nearest_fixed_target(){
     assert!(experiment::within(f64::from(10.35_f32), 10.0));
     assert!(!experiment::within(f64::from(10.35_f32.next_up()), 10.0));

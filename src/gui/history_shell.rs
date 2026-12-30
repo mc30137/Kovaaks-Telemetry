@@ -2040,6 +2040,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn w5_index_preserves_first_id_order_and_field_local_search() {
+        let id = RunId::Telemetry(PathBuf::from("same.json"));
+        let mut rows = vec![
+            mk_row(id.clone(), "ÄPasU", 12, 1., DisplaySourceBadge::Complete),
+            mk_row(id.clone(), "ÄPasU", 11, 2., DisplaySourceBadge::Complete),
+            mk_row(RunId::Official("c".into()), "b", 11, 3., DisplaySourceBadge::OfficialCsv),
+        ];
+        rows[0].date_label = "Dec 1".into();
+        rows[0].cm_per_360 = Some(-0.);
+        rows[1].cm_per_360 = Some(f32::NAN);
+        let mut shell = HistoryShellState::default();
+        shell.rebuild_index(&rows);
+        assert_eq!(shell.index.find(&rows, &id).unwrap().epoch_ms, 12);
+        let order: Vec<_> = shell.index.scenario_rows(&rows, "äpasu").map(|r| r.epoch_ms).collect();
+        assert_eq!(order, [12, 11]);
+        for raw in ["", " PASU ", "Äp", "äp", "dEC", "uDEC", "1-0", "-0.0", "NaN", "18:00"] {
+            shell.drawer_search = raw.into();
+            let q = raw.trim().to_ascii_lowercase();
+            let expected: Vec<_> = rows.iter().enumerate().filter_map(|(i, r)| {
+                let fields = [
+                    r.scenario_name.to_ascii_lowercase(),
+                    r.date_label.to_ascii_lowercase(),
+                    r.cm_per_360.map_or_else(String::new, |cm| format!("{cm:.1}")),
+                ];
+                fields.iter().any(|s| s.contains(&q)).then_some(i)
+            }).collect();
+            assert_eq!(shell.drawer_view(&rows).visible, expected, "{raw}");
+        }
+        rows[0].date_label = "18:00".into();
+        shell.rebuild_index(&rows);
+        assert_eq!(shell.drawer_view(&rows).visible, [0, 1, 2]);
+    }
+
+    #[test]
     fn filter_drawer_rows_honours_mode_source_and_search() {
         let rows = vec![
             mk_row(

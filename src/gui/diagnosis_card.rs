@@ -16,7 +16,7 @@ use crate::diagnosis::{
     DiagnosisConfig, DiagnosisFinding, DiagnosisInput, DiagnosisLang, DiagnosisReport,
     EpistemicLevel, FindingPolarity, GateStatus, TimeRangeSec,
 };
-use crate::gui::data::{normalize_scenario_key, SessionSummaryEntry};
+use crate::gui::data::{normalize_scenario_key, scenario_key_matches, SessionSummaryEntry};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::replay_math::ReplaySequence;
 use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
@@ -264,6 +264,7 @@ struct DiagnosisCacheKey {
     scenario_hash: String,
     current_report_fingerprint: u64,
     index_generation: u64,
+    index_len: usize,
     history_fingerprint: u64,
     perf_ready: bool,
 }
@@ -275,17 +276,6 @@ pub struct SessionDiagnosisCache {
     cached_key: Option<DiagnosisCacheKey>,
     cached_report: Option<DiagnosisReport>,
     pending: Option<PendingHistory>,
-}
-
-// Preserve normalize_scenario_key exactly. Common ASCII names without the
-// legacy marker only need trimming and ASCII case comparison, not two
-// allocations per indexed entry on every warm diagnosis-cache lookup.
-fn scenario_key_matches(name: &str, key: &str) -> bool {
-    if name.is_ascii() && !name.contains("(Live Capture)") {
-        name.trim().eq_ignore_ascii_case(key)
-    } else {
-        normalize_scenario_key(name) == key
-    }
 }
 
 impl SessionDiagnosisCache {
@@ -342,32 +332,39 @@ impl SessionDiagnosisCache {
         perf_run: Option<&PerfDecodedRun>,
         index_generation: u64,
     ) -> Option<&DiagnosisReport> {
-        let scenario_key = normalize_scenario_key(&report.session_meta.scenario_name);
-        let key = DiagnosisCacheKey {
-            session_path: session_path.map(Path::to_path_buf),
-            timestamp_utc: report.session_meta.timestamp_utc.clone(),
-            scenario_hash: report.session_meta.scenario_hash.clone(),
-            current_report_fingerprint: current_report_fingerprint(report),
-            index_generation,
-            history_fingerprint: Self::compute_history_fingerprint(
-                &scenario_key,
-                session_path,
-                sessions,
-            ),
-            perf_ready: perf_run.is_some(),
-        };
-
-        if self.cached_key.as_ref() == Some(&key) && self.pending.is_none() {
-            return self.cached_report.as_ref();
+        let meta = &report.session_meta;
+        let fingerprint = current_report_fingerprint(report);
+        let same_input = self.cached_key.as_ref().is_some_and(|key| {
+            key.index_generation == index_generation
+                && key.index_len == sessions.len()
+                && key.current_report_fingerprint == fingerprint
+                && key.session_path.as_deref() == session_path
+                && key.timestamp_utc == meta.timestamp_utc
+                && key.scenario_hash == meta.scenario_hash
+                && key.perf_ready == perf_run.is_some()
+        });
+        // refresh_sessions 对路径、顺序、文件属性或内容变化递增代际。中间页只消费
+        // 已冻结的路径；末页发布前和成品命中时仍核对摘要（包括同代侧车回填）。
+        let middle_page = same_input && index_generation != 0
+            && self.pending.as_ref().is_some_and(|p| p.paths.len() > READS_PER_UPDATE);
+        let mut restart = None;
+        if !middle_page {
+            let scenario_key = normalize_scenario_key(&meta.scenario_name);
+            let history = Self::compute_history_fingerprint(&scenario_key, session_path, sessions);
+            if !same_input || self.cached_key.as_ref().is_none_or(|k| k.history_fingerprint != history) {
+                restart = Some((scenario_key, history));
+            } else if self.pending.is_none() {
+                return self.cached_report.as_ref();
+            }
         }
         let config = DiagnosisConfig::default();
         let mechanism = resolve_mechanism_profile(report, perf_run);
-        if self.cached_key.as_ref() != Some(&key) {
+        if let Some((scenario_key, history_fingerprint)) = restart {
             let paths = sessions
                 .iter()
                 .filter(|s| {
-                    !session_path.is_some_and(|p| s.path == p)
-                        && scenario_key_matches(&s.scenario_name, &scenario_key)
+                    scenario_key_matches(&s.scenario_name, &scenario_key)
+                        && !session_path.is_some_and(|p| s.path == p)
                         && earlier_epoch(&report.session_meta.timestamp_utc, &s.timestamp_utc)
                             .is_some()
                         // 只排除由轻量报告头已能确定不满足 is_comparable 的局。
@@ -384,7 +381,16 @@ impl SessionDiagnosisCache {
                 .map(|s| s.path.clone())
                 .collect::<Vec<_>>()
                 .into_iter();
-            self.cached_key = Some(key);
+            self.cached_key = Some(DiagnosisCacheKey {
+                session_path: session_path.map(Path::to_path_buf),
+                timestamp_utc: meta.timestamp_utc.clone(),
+                scenario_hash: meta.scenario_hash.clone(),
+                current_report_fingerprint: fingerprint,
+                index_generation,
+                index_len: sessions.len(),
+                history_fingerprint,
+                perf_ready: perf_run.is_some(),
+            });
             self.cached_report = None;
             self.pending = Some(PendingHistory {
                 paths,
