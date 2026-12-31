@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::collector::perf_watcher::format_epoch_ms_iso8601;
 use crate::gui::app::category_accent_color;
 use crate::gui::data::{
-    collect_available_dates, is_backfill_coordinate_system, matches_session_filters, KpiMetricMode,
+    is_backfill_coordinate_system, matches_session_filters, KpiMetricMode,
     ScenarioCategory, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
@@ -73,7 +73,7 @@ use objective::{
     format_replay_digest_for_ai, format_web_ai_csv, format_web_ai_markdown_or_txt,
     web_ai_coach_prompt_text,
 };
-use progress::{normalize_key, CoachSessionIndex};
+use progress::{normalize_key, unique_sessions, CoachSessionIndex};
 pub use progress::{canonical_session_key, evaluate_prescription_progress};
 use token_estimate::{compute_replay_shape_r_norm, load_replay_sequence_for_session};
 pub use token_estimate::{
@@ -203,6 +203,17 @@ impl CoachExportPage {
 
     /// 重新从磁盘 `<save_dir>/ai coach/state/coach_state.json` 加载状态（进入页面或导出后调用）
     pub(crate) fn reload_state(&mut self, save_dir: &Path) {
+        if self
+            .loaded_for_dir
+            .as_deref()
+            .is_some_and(|dir| dir != save_dir)
+        {
+            self.reset_transient_ui();
+            self.selected_keys.clear();
+            self.date_filter = None;
+            self.last_web_export_file = None;
+            self.feedback = None;
+        }
         let coach_dir = ai_coach_dir_for_save_dir(save_dir);
         self.coach_state = load_coach_state(&coach_dir);
         self.loaded_for_dir = Some(save_dir.to_path_buf());
@@ -214,8 +225,8 @@ impl CoachExportPage {
             return 0;
         }
         let ledger = CoachSessionIndex::new(&self.coach_state);
-        sessions
-            .iter()
+        unique_sessions(sessions)
+            .into_iter()
             .filter(|entry| !entry.is_synthetic && !entry.is_empty_run && ledger.is_pending(entry))
             .count()
     }
@@ -233,8 +244,8 @@ impl CoachExportPage {
             return self.count_pending_unexported(sessions);
         }
         let ledger = CoachSessionIndex::new(&self.coach_state);
-        sessions
-            .iter()
+        unique_sessions(sessions)
+            .into_iter()
             .filter(|entry| {
                 !entry.is_synthetic
                     && !entry.is_empty_run
@@ -317,7 +328,12 @@ impl CoachExportPage {
         let mut unexported_targets = Vec::new();
         let mut count_exported = 0usize;
         let mut count_analyzed = 0usize;
-        for entry in sessions {
+        let queue = unique_sessions(sessions);
+        let mut dates = BTreeMap::new();
+        for &entry in &queue {
+            if !entry.date_day.is_empty() {
+                *dates.entry(entry.date_day.clone()).or_insert(0usize) += 1;
+            }
             if self.exclude_synthetic_empty && (entry.is_synthetic || entry.is_empty_run) {
                 continue;
             }
@@ -335,16 +351,29 @@ impl CoachExportPage {
         // 待导出卡片和一键导出按钮必须统计同一批完整对局。
         let count_unexported = unexported_targets.len();
         let total_pool = count_unexported + count_exported + count_analyzed;
-        let selected_entries: Vec<&SessionSummaryEntry> = sessions
+        let selected_entries: Vec<_> = queue
             .iter()
+            .copied()
             .filter(|e| self.selected_keys.contains(&canonical_session_key(e)))
             .collect();
         let selected_len = selected_entries.len();
+        if selected_len != self.selected_keys.len() {
+            self.selected_keys = selected_entries
+                .iter()
+                .map(|e| canonical_session_key(e))
+                .collect();
+        }
 
-        let available_dates = collect_available_dates(sessions);
+        if self
+            .date_filter
+            .as_ref()
+            .is_some_and(|d| !dates.contains_key(d))
+        {
+            self.date_filter = None;
+        }
+        let available_dates: Vec<_> = dates.into_iter().rev().collect();
         let query_lower = self.search_query.trim().to_lowercase();
-        let filtered_entries: Vec<&SessionSummaryEntry> = sessions
-            .iter()
+        let filtered_entries: Vec<_> = queue.iter().copied()
             .filter(|e| {
                 if self.exclude_synthetic_empty && (e.is_synthetic || e.is_empty_run) {
                     return false;
@@ -407,7 +436,7 @@ impl CoachExportPage {
             session_queue::render_queue(
             ctx, lang,
             session_queue::QueueSnapshot {
-                sessions,
+                sessions: &queue,
                 available_dates: &available_dates,
                 filtered_entries: &filtered_entries,
                 selected_len,
@@ -1550,14 +1579,18 @@ impl CoachExportPage {
             });
 
         if execute_delete {
-            let target_paths: BTreeSet<&Path> =
-                confirm.items.iter().map(|i| i.path.as_path()).collect();
+            let target_paths: BTreeSet<_> = confirm
+                .items
+                .iter()
+                .map(|i| (i.path.as_path(), i.key.as_str()))
+                .collect();
             let targets: Vec<&SessionSummaryEntry> = sessions
                 .iter()
-                .filter(|e| target_paths.contains(e.path.as_path()))
+                .filter(|e| {
+                    target_paths.contains(&(e.path.as_path(), canonical_session_key(e).as_str()))
+                })
                 .collect();
-            let mut deleted_ok = false;
-            match delete_sessions_from_ai_coach(save_dir, &targets) {
+            let deleted_ok = match delete_sessions_from_ai_coach(save_dir, &targets) {
                 Ok(res) => {
                     for item in &confirm.items {
                         self.selected_keys.remove(&item.key);
@@ -1578,12 +1611,15 @@ impl CoachExportPage {
                             )
                         },
                     ));
-                    deleted_ok = true;
+                    true
                 }
                 Err(err) => {
+                    // A later index or copy cleanup error can follow successful source deletion.
+                    self.reload_state(save_dir);
                     self.feedback = Some((true, err));
+                    targets.iter().any(|e| matches!(e.path.try_exists(), Ok(false)))
                 }
-            }
+            };
             self.pending_delete_confirm = None;
             return deleted_ok;
         }
@@ -1871,8 +1907,8 @@ impl CoachExportPage {
             });
 
         if let Some(chosen_tier) = execute_tier {
-            if let Some(target_entry) = sessions
-                .iter()
+            if let Some(target_entry) = unique_sessions(sessions)
+                .into_iter()
                 .find(|e| canonical_session_key(e) == confirm.session_key)
             {
                 match self.tier3_export_target {
@@ -2048,6 +2084,241 @@ fn render_help_section(ui: &mut egui::Ui, heading: &str, body: &str, body_color:
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w7_k2 {
+    use super::*;
+    use crate::temp_util::StagingTempDir;
+
+    fn sample() -> (StagingTempDir, SessionSummaryEntry) {
+        let tmp = StagingTempDir::with_prefix("coach-boundary-").unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Pasu".into();
+        report.session_meta.timestamp_utc = "2026-12-24T12:00:00Z".into();
+        report.session_meta.duration_sec = 60.0;
+        report.session_meta.integrity_check.telemetry_shots_fired = 20;
+        fs::write(dir.join("run.json"), serde_json::to_vec(&report).unwrap()).unwrap();
+        let mut runs = Vec::new();
+        crate::gui::data::scan_sessions_recursive_one_level(&dir, &mut runs);
+        (tmp, runs.pop().unwrap())
+    }
+
+    #[test]
+    fn paths_rejected_before_source_or_destination_changes() {
+        let (tmp, mut e) = sample();
+        let save = tmp.path();
+        let original = e.path.clone();
+        let victim = save.join("victim.json");
+        fs::write(&victim, b"keep").unwrap();
+        for day in ["..", "../..", r"C:\temp", "....-..-..", r"2026-12-2\"] {
+            e.date_day = day.into();
+            assert!(export_io::export_sessions_to_ai_coach(save, &[&e]).is_err());
+            assert!(delete_sessions_from_ai_coach(save, &[&e]).is_err());
+        }
+        assert!(original.is_file());
+        assert_eq!(fs::read(victim).unwrap(), b"keep");
+        e.date_day.clear();
+        for name in [
+            "CON.json",
+            "com1.json",
+            "NuL .json",
+            "PRN.json",
+            "x.json.",
+            "x.json ",
+            "x:stream.json",
+            "x.replay.json",
+            "manifest.json",
+            r"..\victim.json",
+            "/victim.json",
+            "a\0b.json",
+        ] {
+            e.file_name = name.into();
+            e.path = save.join("sessions").join(name);
+            assert!(
+                export_io::validate_batch(save, &[&e], true).is_err(),
+                "{name}"
+            );
+        }
+        assert!(!ai_coach_dir_for_save_dir(save).exists());
+    }
+
+    #[test]
+    fn duplicate_rows_publish_once_per_channel() {
+        let (tmp, e) = sample();
+        let entries = [&e, &e, &e];
+        let local = export_io::export_sessions_to_ai_coach(tmp.path(), &entries).unwrap();
+        let web = export_io::export_sessions_for_web_ai(
+            tmp.path(),
+            &entries,
+            WebAiExportFormat::CombinedJson,
+            UiLang::En,
+        )
+        .unwrap();
+        assert_eq!((local.exported_count, local.skipped_count), (1, 2));
+        assert_eq!((web.exported_count, web.skipped_count), (1, 2));
+        let bundle: Value = serde_json::from_slice(&fs::read(web.output_file).unwrap()).unwrap();
+        assert_eq!(bundle["sessions"].as_array().unwrap().len(), 1);
+        let state = load_coach_state(&ai_coach_dir_for_save_dir(tmp.path()));
+        assert_eq!(state.exported.len(), 1);
+    }
+
+    #[test]
+    fn manifest_duplicates_and_lost_sidecar_reconcile_against_disk() {
+        let (tmp, e) = sample();
+        let coach = ai_coach_dir_for_save_dir(tmp.path());
+        let local = export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]).unwrap();
+        let manifest = local.target_dir.join("manifest.json");
+        let key = canonical_session_key(&e);
+        let mut m: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let mut stale = m["sessions"][0].clone();
+        stale["replay_tier"] = "L1".into();
+        let rows = m["sessions"].as_array_mut().unwrap();
+        rows.push(stale);
+        for _ in 0..2 {
+            fs::write(&manifest, m.to_string()).unwrap();
+            assert!(load_coach_state(&coach).exported.contains_key(&key));
+            m["sessions"].as_array_mut().unwrap().reverse();
+        }
+        let ledger = coach.join("state/coach_state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        let replay = format!("exported_sessions/{}/run.replay.json", e.date_day);
+        state["exported"][&key]["replay_rel_path"] = replay.clone().into();
+        state["exported"][&key]["replay_tier"] = "L3".into();
+        fs::write(ledger, state.to_string()).unwrap();
+        m["sessions"][0]["replay_tier"] = "L3".into();
+        m["sessions"][0]["replay_rel_path"] = replay.clone().into();
+        fs::write(manifest, m.to_string()).unwrap();
+        assert!(load_coach_state(&coach).exported.is_empty());
+        fs::write(coach.join(replay), "{}").unwrap();
+        assert!(load_coach_state(&coach).exported.contains_key(&key));
+    }
+
+    #[test]
+    fn stale_copy_cleanup_failure_keeps_export_retryable() {
+        let (tmp, e) = sample();
+        let local = export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]).unwrap();
+        let key = canonical_session_key(&e);
+        let blocked = local.target_dir.join(&key).with_extension("replay.json");
+        fs::create_dir(&blocked).unwrap();
+        let result = export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]);
+        assert!(result.is_err());
+        let coach = ai_coach_dir_for_save_dir(tmp.path());
+        assert!(ledger::pending_export_keys(&coach).unwrap().contains(&key));
+        assert!(load_coach_state(&coach).exported.is_empty());
+        fs::remove_dir(blocked).unwrap();
+        export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]).unwrap();
+        assert!(ledger::pending_export_keys(&coach).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_bom_duplicate_slashes_and_corruption() {
+        let (tmp, e) = sample();
+        let coach = ai_coach_dir_for_save_dir(tmp.path());
+        export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]).unwrap();
+        let path = coach.join("state/.export-pending-v1.json");
+        let key = canonical_session_key(&e);
+        let keys = serde_json::json!([key, key.replace('/', "\\")]);
+        fs::write(&path, format!("\u{feff}{keys}")).unwrap();
+        assert_eq!(ledger::pending_export_keys(&coach).unwrap().len(), 1);
+        assert!(load_coach_state(&coach).exported.is_empty());
+        for bytes in [b"[".as_slice(), br#"["../run.json"]"#, br#"[""]"#, b"\xff"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(&path, keys.to_string()).unwrap();
+        export_io::export_sessions_to_ai_coach(tmp.path(), &[&e]).unwrap();
+        assert!(!path.exists());
+        assert!(load_coach_state(&coach).exported.contains_key(&key));
+    }
+
+    #[test]
+    fn newest_analysis_survives_legacy_markers_in_either_order() {
+        let (tmp, e) = sample();
+        let coach = ai_coach_dir_for_save_dir(tmp.path());
+        fs::create_dir_all(coach.join("state")).unwrap();
+        let key = canonical_session_key(&e);
+        let mut records = [
+            serde_json::json!({"key":key, "summary":"new", "analyzed_at":"2026-12-25T01:00:00Z"}),
+            serde_json::json!({"key":key, "summary":"old", "analyzed_at":"2026-12-24T01:00:00Z"}),
+        ];
+        for _ in 0..2 {
+            let state = serde_json::json!({"analyzed": records, "analyzed_files": {&key:true}});
+            fs::write(coach.join("state/coach_state.json"), state.to_string()).unwrap();
+            assert_eq!(load_coach_state(&coach).analyzed[&key].summary, "new");
+            records.reverse();
+        }
+    }
+
+    #[test]
+    fn queue_and_prescription_use_same_unique_runs_after_rescan() {
+        let (tmp, mut e) = sample();
+        let mut page = CoachExportPage::default();
+        page.reload_state(tmp.path());
+        page.selected_keys.insert(canonical_session_key(&e));
+        page.pending_tier3_confirm = Some(estimate_session_tier_tokens(&e));
+        e.is_empty_run = false;
+        e.is_synthetic = false;
+        let mut stale = e.clone();
+        stale.modified_epoch_secs = 0;
+        stale.accuracy_pct = f32::NAN;
+        let rx = AiTrainingPrescription {
+            items: vec![models::PrescribedScenarioItem {
+                scenario_name: e.scenario_name.clone(),
+                target_runs: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut runs = [e, stale];
+        for _ in 0..2 {
+            assert_eq!(page.count_pending_unexported(&runs), 1);
+            let p = evaluate_prescription_progress(&rx, &runs);
+            assert_eq!(p[0].completed_runs, 1);
+            assert!(p[0].avg_accuracy_pct.unwrap().is_finite());
+            runs.reverse();
+        }
+        page.reload_state(&tmp.path().join("another"));
+        assert!(page.selected_keys.is_empty() && page.pending_tier3_confirm.is_none());
+    }
+
+    #[test]
+    fn utf8_estimates_saturate_and_never_split_scalars() {
+        let (_tmp, mut e) = sample();
+        for length in 0..128 {
+            e.scenario_name = "🧑‍🎓汉é\u{0301}".repeat(length);
+            let overhead = e.scenario_name.len().saturating_sub(48).div_ceil(3);
+            assert_eq!(
+                estimate_batch_export_tokens(&[&e], AiReplayDetailTier::Tier1Summary, None),
+                1050 + overhead
+            );
+            assert_eq!(
+                estimate_batch_export_tokens(
+                    &[&e],
+                    AiReplayDetailTier::Tier1Summary,
+                    Some(WebAiExportFormat::CsvSummary)
+                ),
+                320 + overhead
+            );
+        }
+        let tier = AiReplayDetailTier::Tier3FullTrajectory;
+        for d in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            e.duration_sec = d;
+            assert!(estimate_batch_export_tokens(&[&e], tier, None) < usize::MAX);
+        }
+        e.duration_sec = f64::MAX;
+        assert_eq!(
+            estimate_batch_export_tokens(&[&e, &e], tier, Some(WebAiExportFormat::MarkdownPrompt)),
+            usize::MAX
+        );
+        assert_eq!(
+            format_token_count(usize::MAX).replace(',', ""),
+            usize::MAX.to_string()
+        );
+    }
+}
 
 #[cfg(test)]
 mod audit_qa_probes {

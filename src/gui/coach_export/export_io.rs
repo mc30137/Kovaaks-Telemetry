@@ -1,5 +1,7 @@
 use super::ledger::{pending_export_keys, store_pending_export_keys, write_manifest, write_preserved_coach_state};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use crate::collector::sce_map_loader::is_valid_scenario_name;
+use crate::gui::storage_panel::{check_storage_dir, is_storage_link, publish_new_export};
 use super::{
     ai_coach_dir_for_save_dir, build_objective_row, build_tiered_objective_json_value,
     canonical_session_key, coach_state_for_write, format_compact_shot_events_block,
@@ -11,20 +13,94 @@ use super::{
     SessionReplayData, SessionSummaryEntry, UiLang, Value, WebAiExportFormat, WebAiExportResult,
 };
 
+pub(super) fn export_day(entry: &SessionSummaryEntry) -> &str {
+    if entry.date_day.is_empty() {
+        "misc"
+    } else {
+        &entry.date_day
+    }
+}
+
+pub(super) fn valid_session_name(name: &str) -> bool {
+    if !is_valid_scenario_name(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !name.starts_with(char::is_whitespace)
+        && lower.ends_with(".json")
+        && lower != ".json"
+        && lower != "manifest.json"
+        && !lower.ends_with(".replay.json")
+        && name.encode_utf16().count() <= 255 - ".replay".len()
+}
+
+// Session names are identities. Replacing unsafe characters could overwrite an unrelated run.
+// Validate the complete batch before journaling, invalidating copies or deleting any source.
+pub(super) fn validate_batch(
+    save_dir: &Path,
+    entries: &[&SessionSummaryEntry],
+    local: bool,
+) -> Result<(), String> {
+    check_storage_dir(save_dir)?;
+    let coach = ai_coach_dir_for_save_dir(save_dir);
+    check_storage_dir(&coach)?;
+    let root = save_dir.join("sessions");
+    check_storage_dir(&root)?;
+    let exports = coach.join("exported_sessions");
+    if local {
+        check_storage_dir(&exports)?;
+    }
+    let mut paths = BTreeMap::new();
+    for entry in entries {
+        let name = &entry.file_name;
+        let day = export_day(entry);
+        let parent = entry.path.parent().ok_or("对局文件路径无效")?;
+        // Legacy reports may sit directly in the save directory. Storage deletion
+        // independently requires a recognized file under sessions/.
+        let valid_parent = parent == save_dir
+            || parent == root
+            || (parent.parent() == Some(root.as_path()) && parent.file_name().is_some());
+        if !valid_parent
+            || !valid_session_name(name)
+            || entry.path.file_name().and_then(|s| s.to_str()) != Some(name)
+            || (!entry.date_day.is_empty() && !super::progress::is_day_key(day))
+        {
+            return Err("对局文件名、日期或源目录无效，已停止操作".into());
+        }
+        check_storage_dir(parent)?;
+        if local {
+            check_storage_dir(&exports.join(day))?;
+        }
+        if let Some(previous) = paths.insert((day, name.to_lowercase()), &entry.path) {
+            if previous != &entry.path {
+                return Err("同一导出路径对应多份对局，已停止操作".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn regular_source(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_storage_link(&m))
+}
+
 /// 旧报告可按同名查找，但路径匹配不代表文件属于本局。摘要、预估、L3 共用同一校验。
 pub(super) fn load_companion_replay(
     session_path: &Path,
     report: &AiCoachSessionReport,
 ) -> Option<(SessionReplayData, usize)> {
-    let path = match report.replay_file.as_deref().map(str::trim) {
-        Some(name) if name.ends_with(".replay.json")
-            && !name.contains("..") && !name.contains(['/', '\\', ':']) => {
+    let path = match report.replay_file.as_deref() {
+        Some(name)
+            if name.ends_with(".replay.json")
+                && !name.contains("..")
+                && is_valid_scenario_name(name) =>
+        {
             session_path.parent()?.join(name)
         }
         Some(_) => return None,
         None => session_path.with_extension("replay.json"),
     };
-    if !fs::symlink_metadata(&path).ok()?.is_file() {
+    if !regular_source(&path) {
         return None;
     }
     let raw = fs::read(path).ok()?;
@@ -53,17 +129,20 @@ pub(super) fn invalidate_rejected_exported_session(
     dst_path: &Path,
     key: &str,
     state: &mut CoachStateFile,
-) {
-    if dst_path.is_file() {
-        let _ = fs::remove_file(dst_path);
-    }
-    remove_exported_replay(dst_path);
+) -> Result<(), String> {
+    remove_copy(dst_path)?;
+    remove_copy(&dst_path.with_extension("replay.json"))?;
     state.exported.remove(key);
+    Ok(())
 }
 
-/// 只能清理与导出主报告同名的侧车，旧账本可能引用其他对局。
-fn remove_exported_replay(dst_path: &Path) {
-    let _ = fs::remove_file(dst_path.with_extension("replay.json"));
+/// A locked stale copy must not be acknowledged as removed in both indexes.
+fn remove_copy(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理导出副本失败 ({}): {e}", path.display())),
+    }
 }
 
 /// 只写入刚用于摘要的已知回放字段，不再二次打开源路径或转发额外字段。
@@ -85,16 +164,33 @@ pub fn export_sessions_to_ai_coach_with_tier(
     tier: AiReplayDetailTier,
     lang: UiLang,
 ) -> Result<ExportBatchResult, String> {
+    validate_batch(save_dir, entries, true)?;
     let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
     let _ledger_lock = lock_coach_ledger(&ai_coach_dir)?;
+    for dir in [
+        "memory",
+        "template_backups",
+        "data",
+        "data/runs",
+        "research",
+        "research/findings",
+        "research/hypotheses",
+        "research/scripts",
+        "research/archive",
+    ] {
+        check_storage_dir(&ai_coach_dir.join(dir))?;
+    }
     scaffold_ai_coach_workspace(save_dir)?;
     let exported_root = ai_coach_dir.join("exported_sessions");
 
     let mut state = coach_state_for_write(&ai_coach_dir)?;
     // 先保存本批意图再发布副本：即便进程在两份索引之间退出，也能从队列重选。
     let mut pending = pending_export_keys(&ai_coach_dir)?;
-    let mut completed: BTreeSet<_> = entries.iter().filter(|e| e.path.is_file())
-        .map(|e| canonical_session_key(e)).collect();
+    let mut completed: BTreeSet<_> = entries
+        .iter()
+        .filter(|e| regular_source(&e.path))
+        .map(|e| canonical_session_key(e))
+        .collect();
     if !completed.is_subset(&pending) {
         pending.extend(completed.iter().cloned());
         store_pending_export_keys(&ai_coach_dir, &pending)?;
@@ -108,18 +204,19 @@ pub fn export_sessions_to_ai_coach_with_tier(
     let mut state_dirty = false;
     let mut replay_errors = Vec::new();
 
+    let mut seen = BTreeSet::new();
     for entry in entries {
         let key = canonical_session_key(entry);
-        if !completed.contains(&key) || !entry.path.is_file() {
+        if !seen.insert(key.clone()) {
+            skipped_count += 1;
+            continue;
+        }
+        if !completed.contains(&key) || !regular_source(&entry.path) {
             completed.remove(&key);
             skipped_count += 1;
             continue;
         }
-        let sub_folder = if entry.date_day.is_empty() {
-            "misc"
-        } else {
-            entry.date_day.as_str()
-        };
+        let sub_folder = export_day(entry);
         let dst_dir = exported_root.join(sub_folder);
         fs::create_dir_all(&dst_dir)
             .map_err(|e| format!("创建导出日期目录失败 ({}): {}", dst_dir.display(), e))?;
@@ -127,15 +224,22 @@ pub fn export_sessions_to_ai_coach_with_tier(
 
         let raw_str = match fs::read_to_string(&entry.path) {
             Ok(s) => s,
+            Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
+                // Transient sharing or permission errors do not prove corruption.
+                completed.remove(&key);
+                skipped_count += 1;
+                continue;
+            }
             Err(_) => {
-                invalidate_rejected_exported_session(&dst_path, &key, &mut state);
+                invalidate_rejected_exported_session(&dst_path, &key, &mut state)?;
                 state_dirty = true;
+                incomplete_or_corrupt_skipped += 1;
                 skipped_count += 1;
                 continue;
             }
         };
         let Some(parsed_report) = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok() else {
-            invalidate_rejected_exported_session(&dst_path, &key, &mut state);
+            invalidate_rejected_exported_session(&dst_path, &key, &mut state)?;
             state_dirty = true;
             skipped_count += 1;
             incomplete_or_corrupt_skipped += 1;
@@ -144,7 +248,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
         if parsed_report.session_meta.integrity_check.analysis_unavailable_with_backfill(
             is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system),
         ) {
-            invalidate_rejected_exported_session(&dst_path, &key, &mut state);
+            invalidate_rejected_exported_session(&dst_path, &key, &mut state)?;
             state_dirty = true;
             skipped_count += 1;
             incomplete_or_corrupt_skipped += 1;
@@ -188,7 +292,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
         })?;
 
         if replay_rel_path.is_none() {
-            remove_exported_replay(&dst_path);
+            remove_copy(&dst_path.with_extension("replay.json"))?;
         }
 
         let rel_path = format!("exported_sessions/{}/{}", sub_folder, entry.file_name);
@@ -302,9 +406,8 @@ pub fn export_sessions_for_web_ai_with_tier(
         .to_string());
     }
 
+    validate_batch(save_dir, entries, false)?;
     let output_dir = web_ai_exports_dir_for_save_dir(save_dir);
-    fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("创建网页端 AI 导出目录失败 ({}): {}", output_dir.display(), e))?;
 
     let now_iso = now_iso8601_utc();
     let stamp: String = now_iso
@@ -324,8 +427,9 @@ pub fn export_sessions_for_web_ai_with_tier(
     let mut skipped_count = 0usize;
     let mut incomplete_or_corrupt_skipped = 0usize;
 
+    let mut seen = BTreeSet::new();
     for entry in entries {
-        if !entry.path.is_file() {
+        if !seen.insert(canonical_session_key(entry)) || !regular_source(&entry.path) {
             skipped_count += 1;
             continue;
         }
@@ -412,18 +516,7 @@ pub fn export_sessions_for_web_ai_with_tier(
     let exported_count = rows.len();
     let ext = format.extension();
     let tier_tag = tier.short_tag();
-    let mut output_file = output_dir.join(format!(
-        "kovaaks_web_ai_{}_{}_{}runs.{}",
-        tier_tag, stamp_tag, exported_count, ext
-    ));
-    let mut suffix = 1u32;
-    while output_file.exists() && suffix <= 99 {
-        output_file = output_dir.join(format!(
-            "kovaaks_web_ai_{}_{}_{}runs_{}.{}",
-            tier_tag, stamp_tag, exported_count, suffix, ext
-        ));
-        suffix += 1;
-    }
+    let stem = format!("kovaaks_web_ai_{tier_tag}_{stamp_tag}_{exported_count}runs");
 
     let payload = match format {
         WebAiExportFormat::MarkdownPrompt => {
@@ -448,8 +541,17 @@ pub fn export_sessions_for_web_ai_with_tier(
         WebAiExportFormat::CsvSummary => format_web_ai_csv(&rows),
     };
 
-    crate::temp_util::write_bytes_atomic(&output_file, payload.as_bytes())
-        .map_err(|e| format!("写入网页端 AI 导出文件失败 ({}): {}", output_file.display(), e))?;
+    let output_file = publish_new_export(
+        &output_dir,
+        |i| {
+            if i == 0 {
+                format!("{stem}.{ext}")
+            } else {
+                format!("{stem}_{i}.{ext}")
+            }
+        },
+        payload.as_bytes(),
+    )?;
 
     Ok(WebAiExportResult {
         exported_count,

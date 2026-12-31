@@ -376,7 +376,7 @@ pub(super) fn format_compact_shot_events_block(report: &AiCoachSessionReport, la
     if report.shot_events.is_empty() {
         return String::new();
     }
-    let mut out = String::with_capacity(report.shot_events.len() * 68 + 256);
+    let mut out = String::with_capacity(report.shot_events.len().min(4096) * 68 + 256);
     let _ = writeln!(
         out,
         "- {} ({} {}):",
@@ -409,12 +409,12 @@ pub(super) fn format_compact_shot_events_block(report: &AiCoachSessionReport, la
             s.v_norm,
             s.r_norm,
             s.flick_angle_deg,
-            s.direction_sector,
+            csv_escape(&inline_text(&s.direction_sector)),
             s.ttfm_ms,
             s.primary_flick_ms,
             s.micro_corr_ms,
             s.trigger_delay_ms,
-            land_code,
+            csv_escape(&inline_text(land_code)),
             s.landing_ratio,
             s.path_eff,
             s.pre_click_drift_norm
@@ -449,7 +449,7 @@ pub(super) fn format_replay_digest_for_ai(
             "2D/3D 回放侧车物理重建摘要",
             "2D/3D Replay Sidecar Reconstructed Digest"
         ),
-        seq.scenario_name,
+        inline_text(&seq.scenario_name),
         dur_s,
         seq.frames.len(),
         seq.sample_rate_hz(),
@@ -960,8 +960,8 @@ pub(super) fn format_web_ai_markdown_or_txt(
                 out,
                 "| {} | {} | {} | {} ({}) | {:.1} | {:.1}% | {} | {} | {:.2} | {} |",
                 r.entry_index,
-                r.scenario_name.replace('|', "/"),
-                r.timestamp,
+                markdown_text(&r.scenario_name),
+                markdown_text(&r.timestamp),
                 r.category_label,
                 r.mode_tag,
                 r.official_score,
@@ -995,13 +995,13 @@ pub(super) fn format_web_ai_markdown_or_txt(
     for r in rows {
         let sens_str = match (r.dpi, r.horizontal_sens, r.cm_per_360) {
             (Some(dpi), Some(hs), Some(cm)) => {
-                format!("DPI {} · {} {:.3} · {:.2} cm/360°", dpi, r.sens_scale, hs, cm)
+                format!("DPI {} · {} {:.3} · {:.2} cm/360°", dpi, markdown_text(&r.sens_scale), hs, cm)
             }
             (_, _, Some(cm)) => format!("{:.2} cm/360°", cm),
             _ => tr(lang, "未记录灵敏度", "Sensitivity not recorded").to_string(),
         };
         if as_markdown {
-            let _ = writeln!(out, "### #{}: {} ({})", r.entry_index, r.scenario_name, r.timestamp);
+            let _ = writeln!(out, "### #{}: {} ({})", r.entry_index, markdown_text(&r.scenario_name), markdown_text(&r.timestamp));
         } else {
             let _ = writeln!(out, "\n--- #{}: {} ({}) ---", r.entry_index, r.scenario_name, r.timestamp);
         }
@@ -1013,8 +1013,8 @@ pub(super) fn format_web_ai_markdown_or_txt(
             r.duration_sec,
             r.fov_horizontal,
             sens_str,
-            r.coordinate_system,
-            r.source_file
+            inline_text(&r.coordinate_system),
+            inline_text(&r.source_file)
         );
         let _ = writeln!(
             out,
@@ -1065,7 +1065,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
                 r.path_eff_ratio,
                 r.overkill_stop_delay_ms,
                 r.pre_click_drift_norm,
-                if r.pre_click_dir.is_empty() { "—" } else { &r.pre_click_dir }
+                if r.pre_click_dir.is_empty() { "—".to_owned() } else { markdown_text(&r.pre_click_dir) }
             );
         }
         let _ = writeln!(
@@ -1107,12 +1107,42 @@ pub(super) fn format_web_ai_markdown_or_txt(
     out
 }
 
-fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+// Keep telemetry strings on one line and inside the existing Markdown span/fence.
+fn inline_text(field: &str) -> std::borrow::Cow<'_, str> {
+    if field.contains(['`', '\r', '\n', '\0']) {
+        field.replace(['\r', '\n', '\0'], " ").replace('`', "ˋ").into()
     } else {
-        field.to_string()
+        field.into()
     }
+}
+
+fn markdown_text(field: &str) -> String {
+    inline_text(field).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('|', "&#124;").replace('[', "&#91;").replace(']', "&#93;")
+}
+
+fn csv_escape(field: &str) -> String {
+    // CSV quoting alone does not stop a spreadsheet from interpreting a text cell as a formula.
+    let trimmed = field.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+    let prefix = if trimmed.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']) { "'" } else { "" };
+    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{prefix}{}\"", field.replace('"', "\"\""))
+    } else {
+        format!("{prefix}{field}")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w7_k2_csv_formulas_and_markdown_breakouts() {
+    for prefix in ["=", "+", "-", "@", "\t=", "\u{feff}  +", "\r\n@"] {
+        let cell = csv_escape(&format!("{prefix}SUM(1,\"2\")"));
+        assert!(cell.starts_with("\"'") && cell.ends_with('"'));
+        assert!(cell.contains("\"\"2\"\""));
+    }
+    assert_eq!(csv_escape("1wall 🎯"), "1wall 🎯");
+    let label = markdown_text("x\n```\r<img src=x>|[y]");
+    assert!(!label.contains(['\n', '\r', '`', '<', '>', '|', '[', ']']));
 }
 
 pub(super) fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {

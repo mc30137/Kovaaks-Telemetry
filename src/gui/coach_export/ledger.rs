@@ -1,4 +1,5 @@
 use super::progress::{ledger_key_parts, LedgerLookup};
+use crate::gui::storage_panel::{check_storage_dir, check_storage_file, is_storage_link};
 use super::{
     ai_coach_dir_for_save_dir, canonical_session_key, format_epoch_ms_iso8601, fs,
     invalidate_rejected_exported_session, normalize_key, AiTrainingPrescription, AnalyzedRecord,
@@ -18,9 +19,26 @@ pub(super) fn now_iso8601_utc() -> String {
 const PENDING_EXPORTS: &str = "state/.export-pending-v1.json";
 
 pub(super) fn pending_export_keys(root: &Path) -> Result<BTreeSet<String>, String> {
+    check_storage_file(&root.join(PENDING_EXPORTS))?;
     match fs::read(root.join(PENDING_EXPORTS)) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("未完成导出记录损坏，已保留原件: {e}")),
+        Ok(bytes) => {
+            let keys: Vec<String> =
+                serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                    .map_err(|e| format!("未完成导出记录损坏，已保留原件: {e}"))?;
+            keys.into_iter()
+                .map(|key| {
+                    let key = normalize_key(&key);
+                    let (day, name) = ledger_key_parts(&key);
+                    if (day.is_empty() && key != name)
+                        || key.matches('/').count() > 1
+                        || !super::export_io::valid_session_name(name)
+                    {
+                        return Err("未完成导出记录含非法对局键，已保留原件".into());
+                    }
+                    Ok(key)
+                })
+                .collect()
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(e) => Err(format!("读取未完成导出记录失败: {e}")),
     }
@@ -47,42 +65,67 @@ pub(super) fn store_pending_export_keys(root: &Path, keys: &BTreeSet<String>) ->
 /// - `analyzed` 为字符串值对象 `{ "<key>": "summary" }` 或布尔标记 `{ "<key>": true }`；
 /// - `analyzed` 或 `analyzed_files` 为字符串数组 `["2026-11-28/foo.json", "foo.json"]`。
 pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
+    if check_ledger_dirs(ai_coach_dir).is_err() {
+        return CoachStateFile::default();
+    }
+    let Ok(value) = read_coach_ledger(ai_coach_dir) else {
+        return CoachStateFile::default();
+    };
+    if value
+        .as_ref()
+        .and_then(|v| v.get("schema_version"))
+        .is_some_and(|v| v.as_u64() != Some(1))
+    {
+        return CoachStateFile::default();
+    }
     let manifest = read_manifest_for_write(&ai_coach_dir.join("exported_sessions/manifest.json"));
     // 副本、账本、清单依次发布。有清单的工作区必须三者齐全，才从待选队列移除。
     // 没有清单的旧工作区仍按磁盘恢复；显式写入时也保留可恢复的手工副本。
     let recover_unindexed = manifest.as_ref().is_ok_and(|m| m.get("sessions").is_none());
-    let mut state = coach_state_from_ledger(
-        ai_coach_dir, read_coach_ledger(ai_coach_dir).ok().flatten(), recover_unindexed,
-    );
+    let mut state = coach_state_from_ledger(ai_coach_dir, value, recover_unindexed);
     // 重导时可能留有一对相互吻合的旧收据。只有本批真正在两处落账后才清掉待办键。
     let Ok(pending) = pending_export_keys(ai_coach_dir) else {
         state.exported.clear();
         return state;
     };
     if !pending.is_empty() {
-        state.exported.retain(|key, rec| !exported_record_on_disk(&pending, key, rec));
+        state
+            .exported
+            .retain(|key, rec| !exported_record_on_disk(&pending, key, rec));
     }
     let Ok(manifest) = manifest else {
         state.exported.clear(); // 清单不可读不冒充提交成功，也不动既有分析历史与磁盘文件。
         return state;
     };
     if let Some(rows) = manifest.get("sessions").and_then(Value::as_array) {
-        let committed: BTreeMap<_, _> = rows.iter().filter_map(|row| {
-            let key = ["exported_rel_path", "session_key", "file"].iter()
+        let mut committed = BTreeMap::<String, Vec<&Value>>::new();
+        for row in rows {
+            let key = ["exported_rel_path", "session_key", "file"]
+                .iter()
                 .filter_map(|field| row.get(*field).and_then(Value::as_str))
                 .chain(row.as_str())
-                .find(|key| !key.trim().is_empty())?;
-            Some((normalize_key(key), row))
-        }).collect();
+                .find(|key| !key.trim().is_empty());
+            if let Some(key) = key {
+                committed.entry(normalize_key(key)).or_default().push(row);
+            }
+        }
         let committed = LedgerLookup::new(&committed);
         state.exported.retain(|key, rec| {
-            let row = committed.get(key).or_else(|| committed.get(&rec.exported_rel_path));
-            row.is_some_and(|row| {
-                // 重导同一局升级档位时，旧清单行也不能充当新提交的收据。
-                row.get("replay_tier").and_then(Value::as_str).zip(rec.replay_tier.as_deref())
-                    .is_none_or(|(a, b)| a == b)
-                    && row.get("exported_at").and_then(Value::as_str)
-                        .is_none_or(|at| rec.exported_at.is_empty() || rec.exported_at == at)
+            let row = committed
+                .get(key)
+                .or_else(|| committed.get(&rec.exported_rel_path));
+            row.is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    // 重导同一局升级档位时，旧清单行也不能充当新提交的收据。
+                    row.get("replay_tier")
+                        .and_then(Value::as_str)
+                        .zip(rec.replay_tier.as_deref())
+                        .is_none_or(|(a, b)| a == b)
+                        && row
+                            .get("exported_at")
+                            .and_then(Value::as_str)
+                            .is_none_or(|at| rec.exported_at.is_empty() || rec.exported_at == at)
+                })
             })
         });
     }
@@ -91,6 +134,7 @@ pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
 
 pub(super) fn read_coach_ledger(ai_coach_dir: &Path) -> Result<Option<Value>, String> {
     let path = ai_coach_dir.join("state").join("coach_state.json");
+    check_storage_file(&path)?;
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -107,7 +151,15 @@ pub(super) fn read_coach_ledger(ai_coach_dir: &Path) -> Result<Option<Value>, St
 /// 与 ac_brief.py 的 _coach_state_write_lock 使用同一协议。持有句柄覆盖整个读改写，
 /// 包括清单更新；失败时不等待 GUI 线程，也不继续覆盖账本。
 pub(super) fn lock_coach_ledger(ai_coach_dir: &Path) -> Result<fs::File, String> {
+    check_ledger_dirs(ai_coach_dir)?;
+    check_storage_dir(&ai_coach_dir.join("state/legacy_backups"))?;
     crate::gui::coach_workspace::lock_document(&ai_coach_dir.join("state/coach_state.json"))
+}
+
+fn check_ledger_dirs(root: &Path) -> Result<(), String> {
+    check_storage_dir(root)?;
+    check_storage_dir(&root.join("state"))?;
+    check_storage_dir(&root.join("exported_sessions"))
 }
 
 pub(super) fn coach_state_for_write(ai_coach_dir: &Path) -> Result<CoachStateFile, String> {
@@ -180,6 +232,7 @@ pub(super) fn coach_state_for_write(ai_coach_dir: &Path) -> Result<CoachStateFil
 }
 
 fn read_manifest_for_write(path: &Path) -> Result<Value, String> {
+    check_storage_file(path)?;
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({})),
@@ -210,7 +263,7 @@ fn read_manifest_for_write(path: &Path) -> Result<Value, String> {
     if let Some(rows) = value.get("sessions").and_then(Value::as_array) {
         // Old string-only manifests are recognized, preserved in a backup before regeneration.
         if rows.iter().any(|row| {
-            !row.is_string()
+            row.as_str().is_none_or(|s| s.trim().is_empty())
                 && (!row.is_object()
                     || !["session_key", "exported_rel_path", "file"]
                         .iter()
@@ -448,11 +501,17 @@ fn coach_state_from_ledger(
                 Value::Object(map) => {
                     for (k, v) in map {
                         let norm_k = normalize_key(k);
-                        let rec = serde_json::from_value::<ExportedRecord>(v.clone())
-                            .unwrap_or_else(|_| ExportedRecord {
-                                exported_rel_path: v.as_str().unwrap_or(k).to_string(),
+                        let rec = if let Some(path) = v.as_str() {
+                            ExportedRecord {
+                                exported_rel_path: path.to_owned(),
                                 ..Default::default()
-                            });
+                            }
+                        } else if let Ok(rec) = serde_json::from_value::<ExportedRecord>(v.clone())
+                        {
+                            rec
+                        } else {
+                            continue;
+                        };
                         // 旧账本可能用纯文件名做键，但副本路径仍然记录了实际日期。
                         let (day, name) = ledger_key_parts(&rec.exported_rel_path);
                         if !day.is_empty() && norm_k == name {
@@ -480,8 +539,8 @@ fn coach_state_from_ledger(
             }
         }
 
-        parse_analyzed_value(val.get("analyzed"), &mut state.analyzed);
         parse_analyzed_value(val.get("analyzed_files"), &mut state.analyzed);
+        parse_analyzed_value(val.get("analyzed"), &mut state.analyzed);
 
         if let Some(rx_val) = val.get("active_prescription") {
             if let Ok(rx) = serde_json::from_value::<AiTrainingPrescription>(rx_val.clone()) {
@@ -494,35 +553,61 @@ fn coach_state_from_ledger(
 
     // 额外扫描 `exported_sessions/` 磁盘文件，确保手动拷贝或旧版本导出也能被识别为「已导出」
     let exported_root = ai_coach_dir.join("exported_sessions");
-    let on_disk = scan_exported_files_into_state(&exported_root, &exported_root, 0, &mut state, recover_unindexed);
+    let on_disk = scan_exported_files_into_state(
+        &exported_root,
+        &exported_root,
+        0,
+        &mut state,
+        recover_unindexed,
+    );
 
     // 账本与磁盘对账：导出副本已被清理（例如存储页「清空导出与简报」只删文件、保留 state/）的
     // 条目必须剔除，否则界面会把「文件已不存在」的对局继续显示为「已导出」，本地 Agent 也读不到文件。
     // `analyzed` 属于分析历史记录，不参与对账——副本被清理不撤销既有的分析结论。
-    state
-        .exported
-        .retain(|key, rec| exported_record_on_disk(&on_disk, key, rec));
+    state.exported.retain(|key, rec| {
+        exported_record_on_disk(&on_disk, key, rec)
+            && rec.replay_rel_path.as_deref().is_none_or(|replay| {
+                let main = normalize_key(&rec.exported_rel_path);
+                let main = main.strip_prefix("exported_sessions/").unwrap_or(&main);
+                let expected = Path::new(main).with_extension("replay.json");
+                let expected = normalize_key(&expected.to_string_lossy());
+                let replay = normalize_key(replay);
+                replay.strip_prefix("exported_sessions/").unwrap_or(&replay) == expected
+                    && on_disk.contains(&expected)
+            })
+    });
 
     state
 }
 
 fn parse_analyzed_value(val: Option<&Value>, out: &mut BTreeMap<String, AnalyzedRecord>) {
+    use crate::gui::data::parse_timestamp_utc_to_epoch_ms as timestamp;
     let Some(val) = val else {
         return;
+    };
+    // Repeated legacy rows may arrive newest-first. A marker must not erase a dated note.
+    let mut remember = |key: &str, record: AnalyzedRecord| {
+        let key = normalize_key(key);
+        if key.is_empty() {
+            return;
+        }
+        let rank = |r: &AnalyzedRecord| (timestamp(&r.analyzed_at), !r.summary.is_empty());
+        if out.get(&key).is_none_or(|old| rank(&record) >= rank(old)) {
+            out.insert(key, record);
+        }
     };
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                let norm_k = normalize_key(k);
                 match v {
                     Value::Object(_) => {
-                        let rec =
-                            serde_json::from_value::<AnalyzedRecord>(v.clone()).unwrap_or_default();
-                        out.insert(norm_k, rec);
+                        if let Ok(rec) = serde_json::from_value::<AnalyzedRecord>(v.clone()) {
+                            remember(k, rec);
+                        }
                     }
                     Value::String(s) => {
-                        out.insert(
-                            norm_k,
+                        remember(
+                            k,
                             AnalyzedRecord {
                                 analyzed_at: String::new(),
                                 summary: s.clone(),
@@ -530,7 +615,7 @@ fn parse_analyzed_value(val: Option<&Value>, out: &mut BTreeMap<String, Analyzed
                         );
                     }
                     Value::Bool(true) => {
-                        out.insert(norm_k, AnalyzedRecord::default());
+                        remember(k, AnalyzedRecord::default());
                     }
                     _ => {}
                 }
@@ -540,7 +625,7 @@ fn parse_analyzed_value(val: Option<&Value>, out: &mut BTreeMap<String, Analyzed
             for item in arr {
                 match item {
                     Value::String(k) => {
-                        out.entry(normalize_key(k)).or_default();
+                        remember(k, AnalyzedRecord::default());
                     }
                     Value::Object(obj) => {
                         let key_opt = obj
@@ -549,19 +634,10 @@ fn parse_analyzed_value(val: Option<&Value>, out: &mut BTreeMap<String, Analyzed
                             .or_else(|| obj.get("file_name"))
                             .and_then(|x| x.as_str());
                         if let Some(k) = key_opt {
-                            let rec = AnalyzedRecord {
-                                analyzed_at: obj
-                                    .get("analyzed_at")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                summary: obj
-                                    .get("summary")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                            };
-                            out.insert(normalize_key(k), rec);
+                            if let Ok(rec) = serde_json::from_value::<AnalyzedRecord>(item.clone())
+                            {
+                                remember(k, rec);
+                            }
                         }
                     }
                     _ => {}
@@ -588,24 +664,28 @@ pub(super) fn scan_exported_files_into_state(
         return on_disk;
     };
     for ent in rd.flatten() {
+        let Ok(meta) = ent.metadata() else { continue };
+        if is_storage_link(&meta) {
+            continue;
+        }
         let p = ent.path();
-        if p.is_dir() && depth < 2 {
+        if meta.is_dir() && depth < 2 {
             on_disk.extend(scan_exported_files_into_state(root, &p, depth + 1, state, recover_unindexed));
-        } else if p.is_file() {
+        } else if meta.is_file() && meta.len() > 0 {
             let file_name = p
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let lower_name = file_name.to_ascii_lowercase();
-            if file_name.eq_ignore_ascii_case("manifest.json")
-                || lower_name.ends_with(".replay.json")
-                || !lower_name.ends_with(".json")
-            {
+            if file_name.eq_ignore_ascii_case("manifest.json") || !lower_name.ends_with(".json") {
                 continue;
             }
             if let Ok(rel) = p.strip_prefix(root) {
                 let rel_key = normalize_key(&rel.to_string_lossy());
                 on_disk.insert(rel_key.clone());
+                if lower_name.ends_with(".replay.json") {
+                    continue;
+                }
                 on_disk.insert(file_name.clone());
                 let bare_exists = state.exported.contains_key(&file_name);
                 if recover_unindexed && !state.exported.contains_key(&rel_key) && !bare_exists {
@@ -686,6 +766,7 @@ pub fn delete_sessions_from_ai_coach(
     if entries.is_empty() {
         return Ok(DeleteSessionsResult::default());
     }
+    super::export_io::validate_batch(save_dir, entries, true)?;
 
     let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
     let exported_root = ai_coach_dir.join("exported_sessions");
@@ -712,19 +793,20 @@ pub fn delete_sessions_from_ai_coach(
     let (deleted_replays, replay_bytes, _) =
         crate::gui::storage_panel::delete_storage_paths_safely(save_dir, &replays);
     let deleted: BTreeSet<_> = deleted.into_iter().collect();
+    let mut cleanup_errors = Vec::new();
     for entry in entries.iter().filter(|e| deleted.contains(&e.path)) {
-        let sub_folder = if entry.date_day.is_empty() {
-            "misc"
-        } else {
-            entry.date_day.as_str()
-        };
+        let sub_folder = super::export_io::export_day(entry);
         let dst_dir = exported_root.join(sub_folder);
         let dst_path = dst_dir.join(&entry.file_name);
         let key = canonical_session_key(entry);
-        pending.remove(&key);
         let had_exported = state.exported.contains_key(&key) || dst_path.is_file();
+        if let Err(error) = invalidate_rejected_exported_session(&dst_path, &key, &mut state) {
+            // Source deletion has already succeeded. Commit the other deletions too.
+            cleanup_errors.push(error);
+            continue;
+        }
+        pending.remove(&key);
         let had_analyzed = state.analyzed.remove(&key).is_some();
-        invalidate_rejected_exported_session(&dst_path, &key, &mut state);
         if had_exported || had_analyzed {
             state_dirty = true;
         }
@@ -750,6 +832,12 @@ pub fn delete_sessions_from_ai_coach(
 
     if pending.len() != old_pending_count {
         store_pending_export_keys(&ai_coach_dir, &pending)?;
+    }
+    if !cleanup_errors.is_empty() {
+        return Err(format!(
+            "已删除 {deleted_sessions} 局原始文件，部分导出副本清理失败：{}",
+            cleanup_errors.join(", ")
+        ));
     }
 
     Ok(DeleteSessionsResult {

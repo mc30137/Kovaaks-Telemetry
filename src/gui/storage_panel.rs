@@ -186,21 +186,26 @@ pub(crate) struct StorageCleanupOutcome {
     pub(crate) touched_sessions_or_replays: bool,
 }
 
-/// 将字节数格式化为易读体积字符串（`B` / `KB` / `MB` / `GB`）
+/// 沿用设置页的 1024 进制，最大 u64 可显示为 16 EB。
 pub(crate) fn format_bytes_human(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{} B", bytes)
+    if bytes < 1024 {
+        return format!("{bytes} B");
     }
+    let mut value = bytes as f64 / 1024.0;
+    if value < 1024.0 {
+        return format!("{value:.1} KB");
+    }
+    for unit in ["MB", "GB", "TB", "PB"] {
+        value /= 1024.0;
+        if value < 1024.0 {
+            return format!("{value:.2} {unit}");
+        }
+    }
+    format!("{:.2} EB", value / 1024.0)
+}
+
+fn storage_fraction(bytes: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { (bytes.min(total) as f64 / total as f64) as f32 }
 }
 
 /// 将相对路径拆分为小写片段，便于跨大小写（如 `AI Coach` / `ai coach`）精确分类
@@ -295,7 +300,7 @@ fn classify_storage_file(rel_path: &Path, path: &Path) -> StorageCategory {
     }
 }
 
-fn is_storage_link(meta: &fs::Metadata) -> bool {
+pub(super) fn is_storage_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -308,11 +313,51 @@ fn is_storage_link(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn collect_files_recursive(
+/// Check each managed directory before creating children, following links or deleting files.
+/// Missing directories are safe to create. Permission failures must not look like absence.
+pub(super) fn check_storage_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !is_storage_link(&m) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!("拒绝使用链接或非目录路径: {}", dir.display())),
+        Err(e) => Err(format!("无法检查目录 ({}): {e}", dir.display())),
+    }
+}
+
+pub(super) fn check_storage_file(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !is_storage_link(&m) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!("拒绝使用链接或非普通文件: {}", path.display())),
+        Err(e) => Err(format!("无法检查文件 ({}): {e}", path.display())),
+    }
+}
+
+/// HTML and Web AI downloads are immutable. The atomic no-replace operation decides
+/// which concurrent writer owns the name, even after a same-second collision.
+pub(super) fn publish_new_export(
+    dir: &Path,
+    filename: impl Fn(u32) -> String,
+    data: &[u8],
+) -> Result<PathBuf, String> {
+    check_storage_dir(dir)?;
+    for index in 0..1000 {
+        let path = dir.join(filename(index));
+        if crate::gui::coach_workspace::create_missing(&path, data)
+            .map_err(|e| format!("写入导出文件失败 ({}): {e}", path.display()))?
+        {
+            return Ok(path);
+        }
+    }
+    Err(format!("导出文件重名过多，请稍后重试 ({})", dir.display()))
+}
+
+fn collect_directory(
     root: &Path,
     dir: &Path,
     empty_or_synth_paths: &HashSet<PathBuf>,
     out: &mut Vec<StorageFileEntry>,
+    pending: &mut Vec<PathBuf>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -338,14 +383,14 @@ fn collect_files_recursive(
             {
                 continue;
             }
-            collect_files_recursive(root, &path, empty_or_synth_paths, out);
+            pending.push(path);
             continue;
         }
         if !meta.is_file() {
             continue;
         }
         let rel_path = path.strip_prefix(root).unwrap_or(&path);
-        let rel_display = rel_path.to_string_lossy().replace('\\', "/");
+        let rel_display = rel_path.to_string_lossy().replace('\\', "/").replace(char::is_control, "�");
         let category = classify_storage_file(rel_path, &path);
         if category == StorageCategory::ProtectedWorkspace && dir == root {
             continue;
@@ -387,8 +432,12 @@ pub(crate) fn scan_storage_inventory(
     }
 
     let mut files = Vec::new();
-    if data_save_dir.exists() {
-        collect_files_recursive(data_save_dir, data_save_dir, &empty_or_synth_paths, &mut files);
+    // Deep user-created subdirectories should not consume the GUI thread's call stack.
+    let mut pending = vec![data_save_dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !is_storage_link(&m)) {
+            collect_directory(data_save_dir, &dir, &empty_or_synth_paths, &mut files, &mut pending);
+        }
     }
     files.sort_by(|a, b| {
         b.size_bytes
@@ -495,6 +544,9 @@ pub(crate) fn delete_storage_paths_safely(
     root_dir: &Path,
     paths: &[PathBuf],
 ) -> (usize, u64, Vec<PathBuf>) {
+    if paths.is_empty() || !fs::symlink_metadata(root_dir).is_ok_and(|m| m.is_dir() && !is_storage_link(&m)) {
+        return (0, 0, Vec::new());
+    }
     let Ok(canon_root) = fs::canonicalize(root_dir) else {
         return (0, 0, Vec::new());
     };
@@ -545,6 +597,7 @@ pub(crate) fn render_storage_management_card(
             .map(|inv| inv.root_dir != data_save_dir)
             .unwrap_or(true);
     if need_rescan {
+        state.pending_confirm = None;
         state.inventory = Some(scan_storage_inventory(data_save_dir, sessions));
         state.dirty = false;
     }
@@ -1153,7 +1206,7 @@ fn render_storage_proportion_bar(ui: &mut egui::Ui, inv: &StorageInventory, lang
             if bytes == 0 {
                 continue;
             }
-            let frac = bytes as f32 / inv.total_bytes as f32;
+            let frac = storage_fraction(bytes, inv.total_bytes);
             let seg_w = (frac * rect.width()).max(2.0).min(rect.max.x - x);
             if seg_w <= 0.0 {
                 break;
@@ -1178,11 +1231,7 @@ fn render_storage_proportion_bar(ui: &mut egui::Ui, inv: &StorageInventory, lang
             StorageCategory::ProtectedWorkspace,
         ] {
             let bytes = inv.summary(cat).map(|s| s.total_bytes).unwrap_or(0);
-            let pct = if inv.total_bytes > 0 {
-                bytes as f32 * 100.0 / inv.total_bytes as f32
-            } else {
-                0.0
-            };
+            let pct = 100.0 * storage_fraction(bytes, inv.total_bytes);
             ui.label(
                 RichText::new(format!(
                     "● {}: {} ({:.1}%)",
@@ -1250,6 +1299,46 @@ mod tests {
             duration_sec: 60.0,
             cm_per_360: None,
         }
+    }
+
+    #[test]
+    fn w7_k2_size_boundaries_and_partial_inventories() {
+        assert_eq!(format_bytes_human(0), "0 B");
+        assert_eq!(format_bytes_human(1023), "1023 B");
+        assert_eq!(format_bytes_human(1 << 40), "1.00 TB");
+        assert_eq!(format_bytes_human(u64::MAX), "16.00 EB");
+        for total in [0, 1, 1024, u64::MAX] {
+            for n in [0, 1, 1024, u64::MAX] {
+                let frac = storage_fraction(n, total);
+                assert!((0.0..=1.0).contains(&frac));
+                if total == 0 { assert_eq!(frac, 0.0); }
+            }
+        }
+    }
+
+    #[test]
+    fn w7_k2_missing_or_unreadable_inventory_and_empty_delete() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("inventory-").unwrap();
+        let path = tmp.path().join("测试🎯");
+        assert_eq!(scan_storage_inventory(&path, &[]).total_files, 0);
+        std::fs::write(&path, b"bad").unwrap();
+        assert!(scan_storage_inventory(&path, &[]).files.is_empty());
+        assert_eq!(delete_storage_paths_safely(tmp.path(), &[]), (0, 0, vec![]));
+        assert!(check_storage_dir(&path).is_err());
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn w7_k2_no_overwrite_after_99_collisions() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("publish-").unwrap();
+        let name = |i| format!("batch_{i}.json");
+        for i in 0..100 {
+            fs::write(tmp.path().join(name(i)), b"old").unwrap();
+        }
+        let target = publish_new_export(tmp.path(), name, b"new").unwrap();
+        assert_eq!(target, tmp.path().join(name(100)));
+        assert_eq!(fs::read(target).unwrap(), b"new");
+        assert_eq!(fs::read(tmp.path().join(name(99))).unwrap(), b"old");
     }
 
     #[test]

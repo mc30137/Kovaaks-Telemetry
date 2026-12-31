@@ -8,41 +8,66 @@
 #![allow(float_literal_f32_fallback)]
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::collector::sensitivity::scale_display_name;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::LocalSessionInsights;
+use crate::gui::storage_panel::{check_storage_dir, publish_new_export};
 use crate::types::AiCoachSessionReport;
 
+// Dynamic strings appear only in text nodes, never in script, style or event handlers.
+// Even a title consisting solely of quotes must fit in the storage scanner's 4 KiB header.
 fn escape_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+    let mut out = String::with_capacity(raw.len().min(512));
+    for (i, ch) in raw.chars().enumerate() {
+        if i == 512 {
+            out.push('…');
+            break;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
+            '\0' => out.push('�'),
             _ => out.push(ch),
         }
     }
     out
 }
 
+struct Measurement(f64);
+
+impl std::fmt::Display for Measurement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_finite() {
+            std::fmt::Display::fmt(&self.0, f)
+        } else {
+            f.write_str("—")
+        }
+    }
+}
+
+fn measured(value: impl Into<f64>) -> Measurement {
+    Measurement(value.into())
+}
+
 fn sanitize_report_filename(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+    let mut out = String::new();
+    for ch in s.trim().chars().take(56) {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
             out.push(ch);
         } else if ch == ' ' {
             out.push('_');
         }
     }
-    if out.is_empty() {
+    if !out.chars().any(char::is_alphanumeric) {
         "SessionReport".to_string()
+    } else if !crate::collector::sce_map_loader::is_valid_scenario_name(&out) {
+        format!("_{out}")
     } else {
         out
     }
@@ -52,7 +77,7 @@ fn build_radar_svg(insights: &LocalSessionInsights, lang: UiLang) -> String {
     let cx = 150.0_f32;
     let cy = 135.0_f32;
     let r_max = 88.0_f32;
-    let n = insights.dimensions.len();
+    let n = insights.dimensions.len().min(6);
     let mut svg = String::from(r#"<svg viewBox="0 0 300 270" class="radar-svg">"#);
     if n < 3 {
         let _ = write!(
@@ -80,7 +105,7 @@ fn build_radar_svg(insights: &LocalSessionInsights, lang: UiLang) -> String {
     }
 
     let mut poly_pts = String::new();
-    for (i, dim) in insights.dimensions.iter().enumerate() {
+    for (i, dim) in insights.dimensions.iter().take(n).enumerate() {
         let ang = -std::f32::consts::FRAC_PI_2
             + (i as f32) * std::f32::consts::TAU / (n as f32);
         let ax = cx + r_max * ang.cos();
@@ -143,7 +168,10 @@ fn build_target_plane_svg(report: &AiCoachSessionReport) -> String {
     // 若为跟枪停留密度网格，先绘制热力格子
     if let Some(grid) = &report.accuracy_heatmap.tracking_density_grid {
         let g = grid.grid_size as usize;
-        if g > 0 && grid.cells.len() == g * g {
+        // The plot is 260 px wide. Reject oversized or malformed grids before scanning cells.
+        if (1..=256).contains(&g) && grid.cells.len() == g * g
+            && grid.extent_r > 0.0 && (grid.extent_r * scale * 4.0).is_finite()
+        {
             let max_cell = *grid.cells.iter().max().unwrap_or(&1).max(&1) as f32;
             let cell_px = (2.0 * grid.extent_r * scale) / (g as f32);
             let origin_x = cx - grid.extent_r * scale;
@@ -187,10 +215,13 @@ fn build_target_plane_svg(report: &AiCoachSessionReport) -> String {
         );
     }
 
-    // 绘制点击落点（超过 500 发则均匀抽稀）
+    // 绘制点击落点（最多 450 发，均匀抽稀）
     if !report.shot_events.is_empty() {
-        let step = (report.shot_events.len() / 450).max(1);
+        let step = report.shot_events.len().div_ceil(450);
         for s in report.shot_events.iter().step_by(step) {
+            if !s.u_norm.is_finite() || !s.v_norm.is_finite() {
+                continue;
+            }
             let px = (cx + s.u_norm * scale).clamp(10.0, 250.0);
             let py = (cy - s.v_norm * scale).clamp(10.0, 250.0);
             let col = if s.is_hit {
@@ -219,11 +250,8 @@ pub(crate) fn generate_standalone_html_report(
     let meta = &report.session_meta;
     let sum = &report.overall_summary;
     let ic = &meta.integrity_check;
-    let title = format!(
-        "{} · {}",
-        meta.scenario_name,
-        tr(lang, "3D 遥测战报", "3D Telemetry Report")
-    );
+    let scenario = escape_html(&meta.scenario_name);
+    let timestamp = meta.timestamp_utc.chars().take(128).collect::<String>();
     let radar_svg = build_radar_svg(insights, lang);
     let target_svg = build_target_plane_svg(report);
 
@@ -231,15 +259,15 @@ pub(crate) fn generate_standalone_html_report(
         Some(s) => format!(
             r#"<span class="chip cyan">{} DPI · {:.3} ({}) · {:.1} cm/360°</span>"#,
             s.dpi,
-            s.horizontal_sens,
+            measured(s.horizontal_sens),
             escape_html(scale_display_name(&s.sens_scale)),
-            s.cm_per_360
+            measured(s.cm_per_360)
         ),
         None => String::new(),
     };
 
     let mut dims_html = String::new();
-    for d in &insights.dimensions {
+    for d in insights.dimensions.iter().take(6) {
         let _ = write!(
             dims_html,
             r#"<div class="dim-card">
@@ -258,7 +286,7 @@ pub(crate) fn generate_standalone_html_report(
     }
 
     let mut highlights_html = String::new();
-    for h in &insights.highlights {
+    for h in insights.highlights.iter().take(32) {
         let _ = write!(
             highlights_html,
             r#"<div class="coach-item good"><b>{} <span class="badge">{}</span></b><p>{}</p></div>"#,
@@ -269,11 +297,11 @@ pub(crate) fn generate_standalone_html_report(
     }
 
     let mut issues_html = String::new();
-    for iss in &insights.issues {
+    for iss in insights.issues.iter().take(32) {
         let shots_str = if iss.example_shots.is_empty() {
             String::new()
         } else {
-            let list: Vec<String> = iss.example_shots.iter().map(|id| format!("#{}", id)).collect();
+            let list: Vec<String> = iss.example_shots.iter().take(32).map(|id| format!("#{}", id)).collect();
             format!(
                 "<div class=\"shot-tags\">{}: {}</div>",
                 tr(lang, "典型发数", "Example shots"),
@@ -291,7 +319,7 @@ pub(crate) fn generate_standalone_html_report(
     }
 
     let mut tension_sigs_html = String::new();
-    for sig in &insights.tension.signals {
+    for sig in insights.tension.signals.iter().take(32) {
         let score = if sig.score == 0 {
             "—".to_string()
         } else {
@@ -318,7 +346,7 @@ pub(crate) fn generate_standalone_html_report(
         let _ = write!(
             seg_bars_html,
             r#"<div class="seg-col"><div class="seg-fill" style="height:{}%;background:{}"></div><span>{}</span></div>"#,
-            (*val).max(8),
+            (*val).clamp(8, 100),
             color,
             idx + 1
         );
@@ -332,15 +360,15 @@ pub(crate) fn generate_standalone_html_report(
             r#"<tr data-hit="{}"><td>#{}</td><td>{:.2}s</td><td>{}</td><td>({:+.2}, {:+.2})</td><td>{:.2}R</td><td>{:.0} ms</td><td>{} ({:.2})</td><td>{:.3}R</td></tr>"#,
             if s.is_hit { "1" } else { "0" },
             s.shot_id,
-            s.t_ms / 1000.0,
+            measured(s.t_ms / 1000.0),
             if s.is_hit { "HIT" } else { "MISS" },
-            s.u_norm,
-            s.v_norm,
-            s.r_norm,
-            total,
+            measured(s.u_norm),
+            measured(s.v_norm),
+            measured(s.r_norm),
+            measured(total),
             escape_html(&s.landing_type),
-            s.landing_ratio,
-            s.pre_click_drift_norm
+            measured(s.landing_ratio),
+            measured(s.pre_click_drift_norm)
         );
     }
 
@@ -350,7 +378,7 @@ pub(crate) fn generate_standalone_html_report(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{page_title}</title>
+<title>{scen_name} · {report_title}</title>
 <style>
 :root {{
   --bg: #080d15; --card: #111927; --card-alt: #162234; --border: #233248;
@@ -417,7 +445,7 @@ th,td {{ padding:7px 8px; border-bottom:1px solid var(--border); text-align:left
     <div class="chips">
       <span class="chip green">{perf_badge}</span>
       {sens_chip}
-      <button onclick="document.documentElement.dataset.theme = document.documentElement.dataset.theme==='dark'?'light':'dark'">{theme_btn}</button>
+      <button id="toggle-theme">{theme_btn}</button>
     </div>
   </div>
 
@@ -468,8 +496,8 @@ th,td {{ padding:7px 8px; border-bottom:1px solid var(--border); text-align:left
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
       <h3 style="margin:0">{shots_title}</h3>
       <div>
-        <button onclick="filterShots('all')">{f_all}</button>
-        <button onclick="filterShots('0')">{f_miss}</button>
+        <button id="show-all">{f_all}</button>
+        <button id="show-misses">{f_miss}</button>
       </div>
     </div>
     <table>
@@ -479,6 +507,12 @@ th,td {{ padding:7px 8px; border-bottom:1px solid var(--border); text-align:left
   </div>
 </main>
 <script>
+document.getElementById('toggle-theme').addEventListener('click', () => {{
+  const root = document.documentElement;
+  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+}});
+document.getElementById('show-all').addEventListener('click', () => filterShots('all'));
+document.getElementById('show-misses').addEventListener('click', () => filterShots('0'));
 function filterShots(mode) {{
   document.querySelectorAll('tbody tr').forEach(tr => {{
     tr.style.display = (mode === 'all' || tr.dataset.hit === mode) ? '' : 'none';
@@ -488,11 +522,11 @@ function filterShots(mode) {{
 </body>
 </html>"#,
         html_lang = if lang == UiLang::Zh { "zh-CN" } else { "en" },
-        page_title = escape_html(&title),
-        scen_name = escape_html(&meta.scenario_name),
-        ts = escape_html(&crate::gui::data::format_timestamp_short(&meta.timestamp_utc)),
-        dur = meta.duration_sec,
-        fov = meta.fov_horizontal,
+        report_title = tr(lang, "3D 遥测战报", "3D Telemetry Report"),
+        scen_name = scenario,
+        ts = escape_html(&crate::gui::data::format_timestamp_short(&timestamp)),
+        dur = measured(meta.duration_sec),
+        fov = measured(meta.fov_horizontal),
         mode_lbl = escape_html(&insights.mode_label),
         perf_badge = if ic.perf_file_matched {
             tr(lang, "官方 .perf 对齐", "Official .perf Aligned")
@@ -506,7 +540,7 @@ function filterShots(mode) {{
         score_title = format_args!(
             "{} · {}/6",
             tr(lang, "综合表现 · 有效分项", "Summary · Measured Axes"),
-            insights.dimensions.len()
+            insights.dimensions.len().min(6)
         ),
         score_note = tr(
             lang,
@@ -514,13 +548,13 @@ function filterShots(mode) {{
             "Note: Scores appear in this standalone HTML report only; AI Coach JSON remains purely objective."
         ),
         k_score = tr(lang, "官方分数", "Official Score"),
-        official_score = ic.official_score,
+        official_score = measured(ic.official_score),
         k_acc = tr(lang, "命中率", "Accuracy"),
-        acc = sum.accuracy_pct,
+        acc = measured(sum.accuracy_pct),
         k_kills = tr(lang, "击杀数", "Kills"),
         kills = sum.kills_total,
         k_ttk = tr(lang, "平均 TTK", "Avg TTK"),
-        ttk = sum.avg_ttk_ms,
+        ttk = measured(sum.avg_ttk_ms),
         radar_svg = radar_svg,
         dims_html = dims_html,
         coach_title = tr(lang, "即时诊断速览", "Instant Takeaways"),
@@ -550,22 +584,24 @@ pub(crate) fn export_html_report_to_dir(
     lang: UiLang,
 ) -> Result<PathBuf, String> {
     let reports_dir = save_dir.join("reports");
-    fs::create_dir_all(&reports_dir)
-        .map_err(|e| format!("创建 reports 目录失败 ({}): {}", reports_dir.display(), e))?;
+    check_storage_dir(save_dir)?;
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let fname = format!(
-        "{}_{}.html",
-        sanitize_report_filename(&report.session_meta.scenario_name),
-        epoch
-    );
-    let out_path = reports_dir.join(fname);
+    let stem = sanitize_report_filename(&report.session_meta.scenario_name);
     let html = generate_standalone_html_report(report, insights, lang);
-    fs::write(&out_path, html)
-        .map_err(|e| format!("写入离线 HTML 战报失败 ({}): {}", out_path.display(), e))?;
-    Ok(out_path)
+    publish_new_export(
+        &reports_dir,
+        |i| {
+            if i == 0 {
+                format!("{stem}_{epoch}.html")
+            } else {
+                format!("{stem}_{i}_{epoch}.html")
+            }
+        },
+        html.as_bytes(),
+    )
 }
 
 #[cfg(test)]
@@ -573,6 +609,128 @@ mod tests {
     use super::*;
     use crate::gui::local_insights::compute_local_session_insights;
     use crate::types::SessionMeta;
+
+    #[test]
+    fn w7_k2_untrusted_labels_never_reach_script_or_attributes() {
+        let mut report = AiCoachSessionReport::default();
+        let mut insights = compute_local_session_insights(&report, None, "palm", UiLang::En);
+        let original = generate_standalone_html_report(&report, &insights, UiLang::En);
+        let script = original.split_once("<script>").unwrap().1;
+        let payload = "</title></script><svg onload=\"x\">'&\0\u{2028}\u{2029}🎯";
+        report.session_meta.scenario_name = payload.into();
+        report.session_meta.timestamp_utc = payload.into();
+        report.shot_events.push(crate::types::ShotEventRecord {
+            landing_type: payload.into(),
+            ..Default::default()
+        });
+        insights.mode_label = payload.into();
+        insights.next_session_goal = format!(r"C:\notes\{payload}");
+        insights.tension.verdict = payload.into();
+        let html = generate_standalone_html_report(&report, &insights, UiLang::En);
+        assert_eq!(html.matches("<script>").count(), 1);
+        assert_eq!(html.matches("</script>").count(), 1);
+        assert_eq!(html.split_once("<script>").unwrap().1, script);
+        assert!(!html.contains("<svg onload"));
+        assert!(!html.contains('\0'));
+        assert!(
+            html.matches("&lt;svg onload=&quot;x&quot;&gt;&#39;&amp;�")
+                .count()
+                >= 6
+        );
+    }
+
+    #[test]
+    fn w7_k2_utf8_escape_mutations_keep_markup_static() {
+        let mut seed = 0x7234_2ac1u32;
+        let mut r = AiCoachSessionReport::default();
+        let i = compute_local_session_insights(&r, None, "palm", UiLang::En);
+        let tags = |s: String| s.matches('<').count();
+        let baseline = tags(generate_standalone_html_report(&r, &i, UiLang::En));
+        for n in 0..256 {
+            let mut input = String::new();
+            for _ in 0..n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                input.push(char::from_u32(seed % 0x110000).unwrap_or('�'));
+                input.push(['<', '>', '\'', '"', '&', '\0', '`', '\\'][(seed >> 29) as usize]);
+            }
+            assert!(!escape_html(&input).contains(['<', '>', '"', '\'', '\0']));
+            r.session_meta.scenario_name = input;
+            assert_eq!(
+                tags(generate_standalone_html_report(&r, &i, UiLang::En)),
+                baseline
+            );
+        }
+    }
+
+    #[test]
+    fn w7_k2_invalid_measurements_and_extreme_grids() {
+        use crate::types::{ShotEventRecord, TrackingHeatmapGrid};
+        let mut r = AiCoachSessionReport::default();
+        let i = compute_local_session_insights(&r, None, "palm", UiLang::Zh);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            r.session_meta.duration_sec = f64::from(bad);
+            r.session_meta.fov_horizontal = bad;
+            r.overall_summary.accuracy_pct = bad;
+            r.shot_events = vec![ShotEventRecord {
+                t_ms: f64::from(bad),
+                u_norm: bad,
+                v_norm: bad,
+                landing_ratio: bad,
+                ttfm_ms: f32::MAX,
+                primary_flick_ms: f32::MAX,
+                ..Default::default()
+            }];
+            for (size, extent) in [(1, bad), (1, f32::MAX), (u16::MAX, 2.5), (0, 0.0)] {
+                r.accuracy_heatmap.tracking_density_grid = Some(TrackingHeatmapGrid {
+                    grid_size: size,
+                    extent_r: extent,
+                    cells: vec![1],
+                    ..Default::default()
+                });
+                let html = generate_standalone_html_report(&r, &i, UiLang::Zh);
+                assert!(html.contains("(—, —)"));
+                assert!(!html.contains("NaN") && !html.contains("inf"));
+                assert!(!html.contains("r=\"2.3\""));
+            }
+        }
+    }
+
+    #[test]
+    fn w7_k2_large_html_is_bounded_and_classified_after_collisions() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("reports-").unwrap();
+        let mut r = AiCoachSessionReport::default();
+        let i = compute_local_session_insights(&r, None, "palm", UiLang::Zh);
+        r.session_meta.scenario_name = "\"".repeat(1_000_000);
+        r.shot_events = vec![Default::default(); 20_000];
+        let export = || export_html_report_to_dir(tmp.path(), &r, &i, UiLang::Zh).unwrap();
+        let first = export();
+        assert_ne!(first, export());
+        let html = std::fs::read_to_string(first).unwrap();
+        assert!(html.len() < 200_000);
+        assert_eq!(html.matches("<tr data-hit=").count(), 250);
+        assert!(html.matches("r=\"2.3\"").count() <= 450);
+        let inventory = crate::gui::storage_panel::scan_storage_inventory(tmp.path(), &[]);
+        assert_eq!(inventory.files.len(), 2);
+        assert!(inventory
+            .files
+            .iter()
+            .all(|f| f.category == crate::gui::storage_panel::StorageCategory::HtmlReports));
+    }
+
+    #[test]
+    fn w7_k2_filename_mutations_are_bounded_components() {
+        for name in [
+            "CON", "Nul", "COM1", "Lpt²", "....", "C:\\..\\", "a / b", "测试",
+        ] {
+            for suffix in ["", " .", "/..", "\0", "'<>"] {
+                let stem = sanitize_report_filename(&format!("{name}{suffix}"));
+                assert!(crate::collector::sce_map_loader::is_valid_scenario_name(
+                    &stem
+                ));
+            }
+        }
+        assert!(sanitize_report_filename(&"训练".repeat(100_000)).len() <= 168);
+    }
 
     #[test]
     fn radar_requires_three_measured_axes() {

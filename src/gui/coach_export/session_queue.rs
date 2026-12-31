@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) struct QueueSnapshot<'a> {
-    pub(super) sessions: &'a [SessionSummaryEntry],
+    pub(super) sessions: &'a [&'a SessionSummaryEntry],
     pub(super) available_dates: &'a [(String, usize)],
     pub(super) filtered_entries: &'a [&'a SessionSummaryEntry],
     pub(super) selected_len: usize,

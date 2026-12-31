@@ -13,6 +13,7 @@ use crate::gui::{
     coach_workspace::lock_document,
     data::{parse_timestamp_utc_to_epoch_ms, SessionSummaryEntry},
     settings::ai_coach_dir_for_save_dir,
+    storage_panel::{check_storage_dir, check_storage_file},
 };
 
 use super::canonical_session_key;
@@ -200,8 +201,9 @@ impl Progress {
     fn valid(&self) -> bool {
         (1..=MAX_EPOCH).contains(&self.evaluated_at_ms)
             && self.matched <= self.eligible
+            && self.current <= self.eligible
             && self.missing_metric <= self.eligible
-            && self.window_seen <= MAX_WINDOW
+            && self.window_seen <= MAX_WINDOW.min(self.eligible)
             && self
                 .mean_score
                 .is_none_or(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
@@ -257,7 +259,9 @@ impl Ledger {
                         || (latest.get(g.id.as_str()) == Some(&g.revision) && active.insert(&g.id)))
                     && (g.status != Status::Completed
                         || g.progress.as_ref().is_some_and(|p| {
-                            p.achieved_at_ms.is_some() && p.evidence_key.is_some()
+                            p.achieved_at_ms
+                                .is_some_and(|t| g.definition.includes_time(t, p.evaluated_at_ms))
+                                && p.current >= g.definition.rule.required
                         }))
                     && (g.status != Status::Active
                         || (g.ended_at_ms.is_none()
@@ -291,8 +295,20 @@ struct Run<'a> {
 }
 
 fn runs_from_summaries(sessions: &[SessionSummaryEntry]) -> Vec<Run<'_>> {
+    // Keep same-time conflicts for evaluate(), which excludes contradictory evidence.
+    let mut newest = BTreeMap::new();
+    for s in sessions {
+        let revision = (s.modified_epoch_secs, s.epoch_ms);
+        let slot = newest
+            .entry((&s.date_day, &s.file_name))
+            .or_insert(revision);
+        *slot = (*slot).max(revision);
+    }
     let mut runs: Vec<_> = sessions
         .iter()
+        .filter(|s| {
+            newest.get(&(&s.date_day, &s.file_name)) == Some(&(s.modified_epoch_secs, s.epoch_ms))
+        })
         .map(|s| Run {
             key: canonical_session_key(s),
             scenario: scenario_key(&s.scenario_name),
@@ -323,8 +339,8 @@ struct Values {
 impl From<GoalEvidence> for Values {
     fn from(e: GoalEvidence) -> Self {
         Self {
-            score: e.score,
-            accuracy_pct: e.accuracy_pct,
+            score: e.score.filter(|v| v.abs() <= f64::from(f32::MAX)),
+            accuracy_pct: e.accuracy_pct.filter(|v| (0.0..=100.0).contains(v)),
         }
     }
 }
@@ -514,12 +530,21 @@ pub(super) struct Controller {
     pub(super) load_error: Option<String>,
     pub(super) action_error: Option<String>,
     path: Option<PathBuf>,
-    raw: Vec<u8>,
+    raw: Option<Vec<u8>>,
     sequence: Option<u64>,
     last_poll: Option<Instant>,
     attempted_sequence: Option<u64>,
     next_deadline: Option<u64>,
     pub(super) show_history: bool,
+}
+
+fn check_goal_path(path: &Path) -> Result<(), String> {
+    let state = path.parent().ok_or("缺少目标状态目录")?;
+    let coach = state.parent().ok_or("缺少教练工作区")?;
+    check_storage_dir(coach.parent().ok_or("缺少数据保存目录")?)?;
+    check_storage_dir(coach)?;
+    check_storage_dir(state)?;
+    check_storage_file(path)
 }
 
 impl Controller {
@@ -547,12 +572,17 @@ impl Controller {
         }
         self.last_poll = Some(Instant::now());
         self.attempted_sequence = Some(sequence);
+        if let Err(e) = check_goal_path(&path) {
+            self.load_error = Some(e);
+            return;
+        }
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.ledger = None;
                 self.load_error = None;
-                self.raw.clear();
+                self.raw = None;
+                self.next_deadline = None;
                 self.sequence = Some(sequence);
                 return;
             }
@@ -562,7 +592,7 @@ impl Controller {
             }
         };
         if self.load_error.is_none()
-            && self.raw == bytes
+            && self.raw.as_deref() == Some(bytes.as_slice())
             && self.sequence == Some(sequence)
             && !deadline_due
         {
@@ -600,13 +630,16 @@ impl Controller {
                 .filter_map(|g| g.definition.end_at_ms)
                 .filter(|t| *t >= now)
                 .min();
-            self.raw = if changed {
+            self.raw = Some(if changed {
+                if !ledger.validate() {
+                    return Err("训练进度异常，已保留原目标文件".into());
+                }
                 let data = serde_json::to_vec_pretty(&ledger).map_err(|e| e.to_string())?;
                 crate::temp_util::write_bytes_atomic(&path, &data).map_err(|e| e.to_string())?;
                 data
             } else {
                 bytes
-            };
+            });
             self.ledger = Some(ledger);
             self.sequence = Some(sequence);
             Ok(())
@@ -628,6 +661,7 @@ impl Controller {
         action: Status,
     ) -> Result<(), String> {
         let path = self.path.as_ref().ok_or("未初始化目标工作区")?;
+        check_goal_path(path)?;
         let _lock = lock_document(path)?;
         let mut ledger = parse_ledger(&fs::read(path).map_err(|e| e.to_string())?)?;
         let g = ledger
@@ -651,7 +685,9 @@ impl Controller {
         }
         let bytes = serde_json::to_vec_pretty(&ledger).map_err(|e| e.to_string())?;
         crate::temp_util::write_bytes_atomic(path, &bytes).map_err(|e| e.to_string())?;
-        self.raw = bytes;
+        // A concurrent edit to another goal may have arrived before the lock.
+        // Force an evaluation on the next poll even if history did not change.
+        self.raw = None;
         self.ledger = Some(ledger);
         Ok(())
     }
@@ -934,6 +970,41 @@ mod tests {
         controller.poll(dir.path(), &sessions, 3);
         assert!(controller.load_error.is_none());
     }
+    #[test]
+    fn w7_k2_empty_file_after_missing_is_corrupt_then_recovers() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("goal-recovery-").unwrap();
+        let path = ai_coach_dir_for_save_dir(tmp.path()).join(FILE_NAME);
+        let mut controller = Controller::default();
+        controller.poll(tmp.path(), &[], 1);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for bytes in [&b""[..], b"\xff", b"{"] {
+            fs::write(&path, bytes).unwrap();
+            controller.last_poll = None;
+            controller.poll(tmp.path(), &[], 1);
+            assert!(controller.load_error.is_some());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(&path, br#"{"schema_version":1,"goals":[]}"#).unwrap();
+        controller.last_poll = None;
+        controller.poll(tmp.path(), &[], 1);
+        assert!(controller.load_error.is_none());
+        assert!(controller.ledger.unwrap().goals.is_empty());
+    }
+
+    #[test]
+    fn w7_k2_impossible_progress_and_duplicate_revisions_fail_closed() {
+        let mut ledger = contract();
+        ledger.goals.reverse();
+        assert!(ledger.validate());
+        ledger.goals.push(ledger.goals[0].clone());
+        assert!(!ledger.validate());
+        ledger.goals.pop();
+        let mut p = evaluate(&ledger.goals[0].definition, &[], BASE);
+        p.current = u32::MAX;
+        ledger.goals[0].progress = Some(p);
+        assert!(!ledger.validate());
+    }
+
     #[test]
     fn malformed_contract_refused() {
         let ledger = contract();
