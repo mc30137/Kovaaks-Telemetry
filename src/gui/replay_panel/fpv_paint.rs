@@ -46,7 +46,7 @@ pub(super) fn layout_single_line_ellipsized(
     color: Color32,
     max_w: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    if max_w <= 0.0 || text.is_empty() {
+    if !max_w.is_finite() || max_w <= 0.0 || text.is_empty() {
         return painter.layout_no_wrap(String::new(), font, color);
     }
     let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
@@ -85,6 +85,9 @@ pub(super) fn paint_replay_pane_header(
     accent: Color32,
     header: ReplayPaneHeader<'_>,
 ) {
+    if !valid_viewport(rect) {
+        return;
+    }
     let ReplayPaneHeader { role_tag, report, seq, playhead_ms, lang } = header;
     painter.rect_filled(rect, 0.0, palette::BG_PANEL);
     painter.line_segment(
@@ -171,6 +174,9 @@ pub(super) fn paint_replay_pane_header(
 /// 防止超宽扁平窗口把 3D FPV 垂直视场压扁：当画布宽高比超过 2.10 时，
 /// 在画布中央按 16:9 居中裁出有效 3D 视口，保证垂直 FOV 与目标比例正常。
 pub(super) fn fit_fpv_viewport_aspect(canvas: Rect) -> Rect {
+    if !valid_viewport(canvas) {
+        return Rect::ZERO;
+    }
     let w = canvas.width().max(1.0);
     let h = canvas.height().max(1.0);
     let max_aspect = 2.10_f32;
@@ -190,11 +196,11 @@ pub(super) fn fpv_view_contains(
     left_view: Rect,
     right_view: Rect,
 ) -> bool {
+    let contains = |rect: Rect| valid_viewport(rect) && rect.contains(p);
     if dual_active {
-        fit_fpv_viewport_aspect(left_view).contains(p)
-            || fit_fpv_viewport_aspect(right_view).contains(p)
+        contains(fit_fpv_viewport_aspect(left_view)) || contains(fit_fpv_viewport_aspect(right_view))
     } else {
-        single_view.contains(p)
+        contains(single_view)
     }
 }
 
@@ -213,6 +219,9 @@ pub(super) fn free_look_badge_text(lang: UiLang, compact: bool) -> &'static str 
 
 /// 绘制底部居中的自由环顾角标（自动换行并夹在视口内），返回实际胶囊矩形。
 pub(super) fn paint_free_look_badge(painter: &egui::Painter, rect: Rect, lang: UiLang) -> Rect {
+    if !valid_viewport(rect) {
+        return Rect::ZERO;
+    }
     let compact = rect.width() < 420.0;
     let text = free_look_badge_text(lang, compact);
     let font = FontId::proportional(10.5);
@@ -260,6 +269,9 @@ pub(super) fn paint_fpv_fitted(
     view: FpvFramePaint<'_>,
 ) {
     let fpv_rect = fit_fpv_viewport_aspect(outer_rect);
+    if !valid_viewport(fpv_rect) {
+        return;
+    }
     if fpv_rect.width() + 1.0 < outer_rect.width() {
         painter.rect_filled(outer_rect, Rounding::ZERO, palette::BG_ROOT);
         painter.rect_filled(fpv_rect, Rounding::ZERO, canvas_bg);
@@ -280,6 +292,9 @@ pub(super) fn recent_event_marker_indices(
     t_now: f32,
     trail_ms: f32,
 ) -> Vec<usize> {
+    if !t_now.is_finite() || !trail_ms.is_finite() {
+        return Vec::new();
+    }
     let window_ms = trail_ms.max(180.0);
     seq.events
         .iter()
@@ -291,6 +306,7 @@ pub(super) fn recent_event_marker_indices(
             let t = e.t_offset_ms as f32;
             (t <= t_now && t >= t_now - window_ms).then_some(event_idx)
         })
+        .take(4096)
         .collect()
 }
 
@@ -302,6 +318,9 @@ pub(super) fn paint_fpv(
     let FpvFramePaint {
         content: ReplayFramePaint { seq, frame, trail_ms, vis_cfg, lang }, hfov, now_secs,
     } = view;
+    if !valid_viewport(rect) || !hfov.is_finite() || !frame.t_ms.is_finite() || !trail_ms.is_finite() {
+        return;
+    }
     let view_cam = if vis_cfg.fpv_look_yaw_off.abs() > 1e-3
         || vis_cfg.fpv_look_pitch_off.abs() > 1e-3
     {
@@ -352,7 +371,7 @@ pub(super) fn paint_fpv(
         .clamp(120.0, 4000.0);
 
     // 4. 目标体绘制（先画目标体，再画引导线与准心轨迹，避免靶体遮盖准心与轨迹）
-    for &(uid, pos) in &frame.targets {
+    for &(uid, pos) in frame.targets.iter().take(1024) {
         let Some(meta) = seq.target_meta(uid) else {
             continue;
         };
@@ -448,6 +467,13 @@ pub(super) fn paint_kovaaks_3d_room(
     b: &RoomBoundsCm,
     vis: FpvVisualConfig,
 ) {
+    if !valid_viewport(rect) || !hfov.is_finite()
+        || ![b.min_x, b.max_x, b.min_y, b.max_y, b.min_z, b.max_z, b.tile_step_cm]
+            .into_iter().all(f32::is_finite)
+        || b.min_x >= b.max_x || b.min_y >= b.max_y || b.min_z >= b.max_z
+    {
+        return;
+    }
     let wall_base = Color32::from_rgb(vis.wall_rgb[0], vis.wall_rgb[1], vis.wall_rgb[2]);
     let floor_base = Color32::from_rgb(vis.floor_rgb[0], vis.floor_rgb[1], vis.floor_rgb[2]);
     let ceil_base = lerp_color_rgb(
@@ -585,32 +611,26 @@ pub(super) fn paint_kovaaks_3d_room(
     let step = b.tile_step_cm.max(100.0);
 
     // 地板 (z = min_z) 网格线
-    let mut x = b.min_x;
-    while x <= b.max_x + 0.5 {
+    for x in paint_steps(b.min_x, step).take_while(|&v| v <= b.max_x + 0.5) {
         draw_seg([x, b.min_y, b.min_z], [x, b.max_y, b.min_z], floor_grid_stroke);
         // 左右墙竖向砖缝 (y = min_y / max_y)
         draw_seg([x, b.min_y, b.min_z], [x, b.min_y, b.max_z], wall_grid_stroke);
         draw_seg([x, b.max_y, b.min_z], [x, b.max_y, b.max_z], wall_grid_stroke);
-        x += step;
     }
 
-    let mut y = b.min_y;
-    while y <= b.max_y + 0.5 {
+    for y in paint_steps(b.min_y, step).take_while(|&v| v <= b.max_y + 0.5) {
         draw_seg([b.min_x, y, b.min_z], [b.max_x, y, b.min_z], floor_grid_stroke);
         // 前后靶墙竖向砖缝 (x = min_x / max_x)
         draw_seg([b.max_x, y, b.min_z], [b.max_x, y, b.max_z], wall_grid_stroke);
         draw_seg([b.min_x, y, b.min_z], [b.min_x, y, b.max_z], wall_grid_stroke);
-        y += step;
     }
 
     // 四面墙的水平砖缝 (z 方向分层)
-    let mut z = b.min_z + step;
-    while z < b.max_z - 0.5 {
+    for z in paint_steps(b.min_z + step, step).take_while(|&v| v < b.max_z - 0.5) {
         draw_seg([b.max_x, b.min_y, z], [b.max_x, b.max_y, z], wall_grid_stroke);
         draw_seg([b.min_x, b.min_y, z], [b.min_x, b.max_y, z], wall_grid_stroke);
         draw_seg([b.min_x, b.min_y, z], [b.max_x, b.min_y, z], wall_grid_stroke);
         draw_seg([b.min_x, b.max_y, z], [b.max_x, b.max_y, z], wall_grid_stroke);
-        z += step;
     }
 
     // 房间 12 条结构折角线（强化墙地交界透视感）
@@ -709,7 +729,7 @@ fn paint_next_kill_guide_line_3d(
         let delta = target_screen - crosshair;
         let dist_px = delta.length();
         if dist_px > 6.0 {
-            draw_dashed_line(
+            paint_guide_dashes(
                 painter,
                 crosshair,
                 target_screen,
@@ -726,6 +746,7 @@ fn paint_next_kill_guide_line_3d(
             let r_cm = seq
                 .target_meta(target_uid)
                 .map(|m| m.radius_cm.max(m.half_height_cm))
+                .filter(|r| r.is_finite())
                 .unwrap_or(45.0);
             let r_px = ((r_cm / depth) * focal).clamp(8.0, 120.0) + 5.0;
             paint_target_lock_brackets(painter, target_screen, r_px, line_col);
@@ -769,7 +790,7 @@ fn paint_next_kill_guide_line_3d(
             hfov,
             rect,
         ) {
-            draw_dashed_line(
+            paint_guide_dashes(
                 painter,
                 crosshair,
                 edge_pt,
@@ -783,6 +804,9 @@ fn paint_next_kill_guide_line_3d(
 
 /// 在目标四周绘制四角锁定框（标识「下一击杀目标」）
 pub(super) fn paint_target_lock_brackets(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    if !drawable_point(center) || !(0.1..=65_536.0).contains(&radius) {
+        return;
+    }
     let arm = (radius * 0.38).clamp(4.0, 14.0);
     let stroke = Stroke::new(1.5, color);
     for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
@@ -810,8 +834,7 @@ fn paint_trail_3d(
     let start = (frame.t_ms - trail_ms).max(0.0);
     let step = 4.0_f32; // 250Hz 加密插值步长，使高速甩枪弧线与颜色过渡丝滑连续
     let mut prev: Option<(Pos2, InterpolatedFrame)> = None;
-    let mut t = start;
-    while t <= frame.t_ms + 0.01 {
+    for t in paint_steps(start, step).take_while(|&t| t <= frame.t_ms + 0.01) {
         let Some(sample) = seq.sample_at(t) else {
             break;
         };
@@ -848,7 +871,6 @@ fn paint_trail_3d(
             painter.line_segment([a, b], Stroke::new(width, base_col.linear_multiply(alpha_fade)));
         }
         prev = screen.map(|p| (p, sample));
-        t += step;
     }
 }
 
@@ -863,6 +885,8 @@ fn paint_target_body(
     style: TargetPaintStyle,
 ) {
     let TargetPaintStyle { is_primary, is_next_kill, target_override_rgb, now_secs } = style;
+    let phase = (now_secs as f32) * 3.0;
+    let pulse = if phase.is_finite() { 3.0 + 2.0 * phase.sin() } else { 3.0 };
     let project = |p: [f32; 3]| {
         project_world_to_screen(p, view_cam.pos, view_cam.pitch_deg, view_cam.yaw_deg, hfov, rect)
     };
@@ -900,7 +924,7 @@ fn paint_target_body(
             };
             let r_top = (half_w / d_top) * focal;
             let r_bot = (half_w / d_bot) * focal;
-            if r_top < 0.5 || r_bot < 0.5 {
+            if !(0.5..=1.0e9).contains(&r_top) || !(0.5..=1.0e9).contains(&r_bot) {
                 return;
             }
             let body = Rect::from_min_max(
@@ -917,7 +941,6 @@ fn paint_target_body(
                 painter.circle_stroke(p_bot, r_bot, Stroke::new(1.2, stroke_col));
             }
             if is_primary || is_next_kill {
-                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
                 if let Some(p) = project(pos) {
                     let ring_col = if is_next_kill {
                         GUIDE_KILL_LOCK_COLOR
@@ -996,7 +1019,6 @@ fn paint_target_body(
                     visible_pts.iter().map(|p| p.x).sum::<f32>() / n,
                     visible_pts.iter().map(|p| p.y).sum::<f32>() / n,
                 );
-                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
                 let radius = visible_pts
                     .iter()
                     .map(|p| (*p - center).length())
@@ -1014,7 +1036,7 @@ fn paint_target_body(
                 return;
             };
             let r_px = (half_w / depth) * focal;
-            if r_px < 0.6 {
+            if !(0.6..=1.0e9).contains(&r_px) {
                 return;
             }
             painter.circle_filled(c, r_px, fill_col);
@@ -1025,7 +1047,6 @@ fn paint_target_body(
                 palette::tint(Color32::WHITE, 36),
             );
             if is_primary || is_next_kill {
-                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
                 let ring_col = if is_next_kill {
                     GUIDE_KILL_LOCK_COLOR
                 } else {
@@ -1073,6 +1094,9 @@ pub(crate) fn replay_label_colors() -> (Color32, Color32) {
 }
 
 pub(super) fn label_backdrop(bounds: Rect, opacity: f32) -> egui::Shape {
+    if !valid_viewport(bounds) || !opacity.is_finite() {
+        return egui::Shape::Noop;
+    }
     let (bg, _) = replay_label_colors();
     egui::Shape::rect_filled(
         bounds.expand2(Vec2::new(4.0, 2.0)),
@@ -1087,6 +1111,9 @@ pub(super) fn paint_fpv_hud_and_legend(
     view: FpvFramePaint<'_>,
 ) {
     let FpvFramePaint { content: ReplayFramePaint { seq, frame, trail_ms, vis_cfg, lang }, hfov, .. } = view;
+    if !valid_viewport(rect) {
+        return;
+    }
     let (_, ink) = replay_label_colors();
     let backdrop = |bounds| label_backdrop(bounds, 1.0);
     let left = Pos2::new(rect.left() + 12.0, rect.top() + 10.0);

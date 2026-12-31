@@ -69,6 +69,9 @@ fn lerp_rgb(c0: [f32; 3], c1: [f32; 3], t: f32) -> [f32; 3] {
 /// - `CAPSULE (1)`：竖直圆角胶囊体（柱身比例 `alpha` 与球帽比例 `beta` 由实际半径/半高推导）。
 #[inline]
 pub(crate) fn shape_normalized_r(u: f32, v: f32, radius_cm: f32, half_height_cm: f32, collider_kind: u8) -> f32 {
+    if !u.is_finite() || !v.is_finite() || u.abs().max(v.abs()) > 1.0e17 {
+        return f32::MAX;
+    }
     let au = u.abs();
     let av = v.abs();
     match collider_kind {
@@ -145,13 +148,13 @@ pub(crate) fn report_has_heatmap_summary(report: &AiCoachSessionReport) -> bool 
     if is_backfill_coordinate_system(&hm.coordinate_system) {
         return false;
     }
-    if hm
-        .tracking_density_grid
-        .as_ref()
-        .map(|g| g.total_samples > 0)
-        .unwrap_or(false)
-    {
+    if extract_valid_density_grid(report).is_some() {
         return true;
+    }
+    if ![hm.hit_centroid.u, hm.hit_centroid.v, hm.miss_centroid.u, hm.miss_centroid.v,
+        hm.spread_std.u_std, hm.spread_std.v_std].into_iter().all(f32::is_finite)
+    {
+        return false;
     }
     let rz = &hm.radial_zone_pct;
     let rz_sum = rz.bullseye_0_to_0_33
@@ -161,7 +164,7 @@ pub(crate) fn report_has_heatmap_summary(report: &AiCoachSessionReport) -> bool 
         + rz.far_miss_gt_1_5;
     let q = &hm.quadrant_distribution_pct;
     let q_sum = q.top_right + q.top_left + q.bottom_left + q.bottom_right;
-    rz_sum > 0.1 || q_sum > 0.1
+    (rz_sum.is_finite() && rz_sum > 0.1) || (q_sum.is_finite() && q_sum > 0.1)
 }
 
 /// 校验并提取合法的 2D 靶面停留密度网格
@@ -169,16 +172,25 @@ pub(crate) fn extract_valid_density_grid(
     report: &AiCoachSessionReport,
 ) -> Option<&TrackingHeatmapGrid> {
     let g = report.accuracy_heatmap.tracking_density_grid.as_ref()?;
-    let expected = (g.grid_size as usize).checked_mul(g.grid_size as usize)?;
-    if g.grid_size > 0
-        && g.extent_r > 0.0
-        && g.in_bounds_samples > 0
-        && g.cells.len() == expected
-    {
-        Some(g)
-    } else {
-        None
-    }
+    valid_density_grid(g).then_some(g)
+}
+
+fn valid_density_grid(grid: &TrackingHeatmapGrid) -> bool {
+    // The recorder uses 24×24. Limit percentile scratch space even when
+    // an imported report supplies a matching but enormous cell array.
+    let size = usize::from(grid.grid_size);
+    (1..=1024).contains(&size)
+        && grid.cells.len() == size * size
+        && grid.in_bounds_samples > 0
+        && grid.in_bounds_samples <= grid.total_samples
+        && grid.extent_r > 0.0
+        && (2.0 * grid.extent_r / size as f32).is_normal()
+        && grid.cells.iter().any(|&count| count > 0)
+}
+
+#[inline]
+fn valid_field(len: usize, size: usize) -> bool {
+    (1..=AIMLABS_TEX_SIZE).contains(&size) && len == size * size
 }
 
 /// 任意方形场尺寸下的像素中心转归一化坐标 `(u, v)`（`py = 0` 对应顶部 `+AIMLABS_EXTENT_R`）
@@ -202,7 +214,15 @@ fn uv_to_grid_pixel(u: f32, v: f32, size: usize) -> (f32, f32) {
 /// 将单发落点按 2×2 双线性权重投放到 `size × size` 密度缓冲区（恒定 `O(1)` 耗时）
 #[inline]
 fn splat_bilinear(buf: &mut [f32], size: usize, u: f32, v: f32, weight: f32) {
+    if !valid_field(buf.len(), size) || !weight.is_finite() || weight <= 0.0 {
+        return;
+    }
     let (fx, fy) = uv_to_grid_pixel(u, v, size);
+    // Reject outside the bilinear footprint before casting or adding 1.
+    let range = -1.0..size as f32;
+    if !range.contains(&fx) || !range.contains(&fy) {
+        return;
+    }
     let max_i = size as isize - 1;
     let x0_i = fx.floor() as isize;
     let y0_i = fy.floor() as isize;
@@ -227,8 +247,11 @@ fn splat_bilinear(buf: &mut [f32], size: usize, u: f32, v: f32, weight: f32) {
 /// 相比逐点嵌套循环计算二维 `exp()`，可分离模糊将复杂度从 `O(N_shots × R²)` 降至 `O(N_shots + W × H × R)`，
 /// 单帧仅约 40 万次乘加，6,000 发会话亦可稳定控制在 1–2ms 内完成。
 fn separable_gaussian_blur(src: &[f32], size: usize, sigma_px: f32) -> (Vec<f32>, f32) {
+    if !valid_field(src.len(), size) {
+        return (Vec::new(), 1.0);
+    }
     let len = size * size;
-    if sigma_px <= 0.15 {
+    if !sigma_px.is_finite() || sigma_px <= 0.15 {
         return (src.to_vec(), 1.0);
     }
     let radius = (sigma_px * 3.0).ceil().clamp(1.0, 28.0) as isize;
@@ -277,7 +300,13 @@ fn separable_gaussian_blur(src: &[f32], size: usize, sigma_px: f32) -> (Vec<f32>
 /// 从 `size × size` 浮点场中双线性采样 `(u, v)` 处的平滑密度值
 #[inline]
 fn sample_field_bilinear(field: &[f32], size: usize, u: f32, v: f32) -> f32 {
+    if !valid_field(field.len(), size) {
+        return 0.0;
+    }
     let (fx, fy) = uv_to_grid_pixel(u, v, size);
+    if !fx.is_finite() || !fy.is_finite() {
+        return 0.0;
+    }
     let max_i = size as isize - 1;
     let x0 = (fx.floor() as isize).clamp(0, max_i) as usize;
     let y0 = (fy.floor() as isize).clamp(0, max_i) as usize;
@@ -336,6 +365,11 @@ fn populate_from_density_grid(
     in_field: &mut [f32],
     out_field: &mut [f32],
 ) {
+    if !valid_density_grid(grid) || !valid_field(in_field.len(), FIELD_SIZE)
+        || !valid_field(out_field.len(), FIELD_SIZE)
+    {
+        return;
+    }
     let gs = grid.grid_size as usize;
     let cell_uv = (2.0 * grid.extent_r) / (gs as f32);
     let len = FIELD_SIZE * FIELD_SIZE;
@@ -462,17 +496,13 @@ fn populate_from_shots(
     in_field: &mut [f32],
     out_field: &mut [f32],
 ) -> bool {
-    let filtered: Vec<_> = report
-        .shot_events
-        .iter()
-        .filter(|s| filter.matches(s))
-        .collect();
-    if filtered.is_empty() {
+    let filtered = report.shot_events.iter()
+        .filter(|s| s.u_norm.is_finite() && s.v_norm.is_finite() && filter.matches(s));
+    let n_shots = filtered.clone().count();
+    if n_shots == 0 {
         return false;
     }
-
-    let n_shots = filtered.len();
-    let is_dense_beam = is_beam_tick_session(report) || n_shots > 400;
+    let is_dense_beam = n_shots > 400 || is_beam_tick_session(report);
     let sigma_in = if n_shots <= 40 {
         0.24_f32
     } else if n_shots <= 100 {
@@ -488,10 +518,7 @@ fn populate_from_shots(
     let mut out_raw = vec![0.0_f32; len];
 
     // O(N) 单趟双线性投放
-    for s in &filtered {
-        if !s.u_norm.is_finite() || !s.v_norm.is_finite() {
-            continue;
-        }
+    for s in filtered {
         let r_shape =
             shape_normalized_r(s.u_norm, s.v_norm, radius_cm, half_height_cm, collider_kind);
         let r_euclid = (s.u_norm * s.u_norm + s.v_norm * s.v_norm).sqrt();
@@ -503,7 +530,12 @@ fn populate_from_shots(
 
         if !s.is_hit || r_shape > 1.0 {
             let max_r = AIMLABS_EXTENT_R - 0.16;
-            let (um, vm) = if r_euclid > max_r && r_euclid > 1e-4 {
+            let (um, vm) = if !r_euclid.is_finite() {
+                // A finite extreme miss must keep its direction at the rim.
+                let (x, y) = (f64::from(s.u_norm), f64::from(s.v_norm));
+                let k = f64::from(max_r) / x.hypot(y);
+                ((x * k) as f32, (y * k) as f32)
+            } else if r_euclid > max_r && r_euclid > 1e-4 {
                 let k = max_r / r_euclid;
                 (s.u_norm * k, s.v_norm * k)
             } else {
@@ -719,7 +751,8 @@ pub(crate) fn build_aimlabs_heatmap_image(
     let collider_kind = resolve_report_collider_kind(report);
     // 旧 Air Pure（R85/H15 被写成 0.176）在这里按 1+H/R 自愈为 1.176，
     // 不再把薄饼靶强制当球。
-    let aspect = resolve_report_target_aspect(report).clamp(0.2, 5.0);
+    let aspect = resolve_report_target_aspect(report);
+    let aspect = if aspect.is_finite() { aspect.clamp(0.2, 5.0) } else { 1.0 };
     let (radius_cm, half_height_cm) = (1.0_f32, aspect);
 
     if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
@@ -736,7 +769,7 @@ pub(crate) fn build_aimlabs_heatmap_image(
     }
 
     let grid_opt = extract_valid_density_grid(report);
-    let has_shots = !report.shot_events.is_empty();
+    let has_shots = report.shot_events.iter().any(|s| s.u_norm.is_finite() && s.v_norm.is_finite());
     let use_grid = grid_opt.is_some()
         && (!has_shots || is_continuous_beam_tracking(report) || prefer_density_overlay);
 
@@ -798,6 +831,98 @@ mod tests {
     };
     use crate::types::ShotEventRecord;
     use std::time::Instant;
+
+    #[test]
+    fn w7_empty_invalid_single_and_identical_shots() {
+        let mut report = AiCoachSessionReport {
+            beam_mode_resolved: true,
+            ..Default::default()
+        };
+        let render = |r: &AiCoachSessionReport| build_aimlabs_heatmap_image(r, ShotFilter::All, false);
+        let (empty, mode) = render(&report);
+        assert_eq!(mode, AimlabsSourceMode::Empty);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            report.shot_events.push(ShotEventRecord {
+                u_norm: bad, is_hit: true, ..Default::default()
+            });
+        }
+        let (invalid, mode) = render(&report);
+        assert_eq!(mode, AimlabsSourceMode::Empty);
+        assert_eq!(empty.pixels, invalid.pixels);
+        let hit = ShotEventRecord { is_hit: true, ..Default::default() };
+        report.shot_events.push(hit.clone());
+        let (mixed, mode) = render(&report);
+        assert_eq!(mode, AimlabsSourceMode::ClickScatter);
+        report.shot_events = vec![hit.clone()];
+        let (single, _) = render(&report);
+        assert_eq!(mixed.pixels, single.pixels);
+        assert_ne!(single.pixels, empty.pixels);
+        report.shot_events = vec![hit; 64];
+        let (identical, _) = render(&report);
+        assert_ne!(identical.pixels, empty.pixels);
+        report.shot_events.truncate(1);
+        report.shot_events[0].u_norm = f32::MAX;
+        report.shot_events[0].v_norm = -f32::MAX;
+        let (huge, _) = render(&report);
+        report.shot_events[0].u_norm = 10.;
+        report.shot_events[0].v_norm = -10.;
+        let (rim, _) = render(&report);
+        assert_eq!(huge.pixels, rim.pixels);
+        assert_ne!(huge.pixels, empty.pixels);
+    }
+
+    #[test]
+    fn w7_fixed_seed_splat_fuzz_preserves_finite_mass() {
+        let mut state = 0x8354_392bu32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f32::from_bits(state)
+        };
+        for size in [1, 2, 24, FIELD_SIZE] {
+            let mut field = vec![0.0; size * size];
+            for _ in 0..2048 {
+                let (u, v) = (next(), next());
+                splat_bilinear(&mut field, size, u, v, 1.);
+                assert!(sample_field_bilinear(&field, size, u, v).is_finite());
+            }
+            assert!(field.iter().all(|x| x.is_finite() && *x >= 0.));
+            let mass = field.iter().sum::<f32>();
+            assert!(mass > 0. && mass <= 2048.01);
+        }
+    }
+
+    #[test]
+    fn w7_grid_dimensions_and_zero_density() {
+        let mut report = AiCoachSessionReport::default();
+        for (size, extent, cells) in [
+            (0, 1., vec![]), (1, 0., vec![1]), (1, f32::INFINITY, vec![1]),
+            (1, f32::NAN, vec![1]), (1, f32::MAX, vec![1]), (2, 2., vec![1]),
+            (1, 2., vec![0]), (u16::MAX, 1., vec![]), (1025, 1., vec![1; 1025 * 1025]),
+        ] {
+            report.accuracy_heatmap.tracking_density_grid = Some(TrackingHeatmapGrid {
+                grid_size: size, extent_r: extent, cells, total_samples: 1, in_bounds_samples: 1,
+            });
+            assert!(extract_valid_density_grid(&report).is_none());
+            assert!(!report_has_heatmap_summary(&report));
+        }
+        report.accuracy_heatmap.tracking_density_grid = Some(TrackingHeatmapGrid {
+            grid_size: 1, extent_r: 2.5, cells: vec![u32::MAX],
+            total_samples: u32::MAX, in_bounds_samples: u32::MAX,
+        });
+        let mut inside = vec![0.; FIELD_SIZE * FIELD_SIZE];
+        let mut outside = inside.clone();
+        populate_from_density_grid(extract_valid_density_grid(&report).unwrap(), 0, 1., 1.,
+            &mut inside, &mut outside);
+        assert!(inside.iter().any(|&v| v > 0.9));
+        assert!(inside.iter().chain(&outside).all(|v| (0.0..=1.0).contains(v)));
+        for n in [0, 2, usize::MAX] {
+            let mut buf = [0.0];
+            splat_bilinear(&mut buf, n, 0., 0., 1.);
+            assert_eq!(buf, [0.0]);
+            assert_eq!(sample_field_bilinear(&buf, n, 0., 0.), 0.);
+            assert!(separable_gaussian_blur(&buf, n, 1.).0.is_empty());
+        }
+    }
 
     #[test]
     fn test_aimlabs_heatmap_image_modes() {

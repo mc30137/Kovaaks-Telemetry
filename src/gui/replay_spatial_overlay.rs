@@ -91,6 +91,14 @@ impl FpvViewCamera {
         yaw_off_deg: f32,
         pitch_off_deg: f32,
     ) -> Self {
+        let yaw_off_deg = if !yaw_off_deg.is_finite() {
+            0.0
+        } else if yaw_off_deg.abs() >= 1_048_576.0 {
+            wrap_angle_180(yaw_off_deg)
+        } else {
+            yaw_off_deg
+        };
+        let pitch_off_deg = if pitch_off_deg.is_finite() { pitch_off_deg } else { 0.0 };
         let is_free_look = yaw_off_deg.abs() > 1e-3 || pitch_off_deg.abs() > 1e-3;
         Self {
             pos: frame.cam_pos,
@@ -236,27 +244,12 @@ fn pair_event_cam_and_target(
     }
 }
 
-/// 在全时间窗内按配额确定性均匀取样（保留首尾全时段分布）
-fn uniform_sample_bucket(
-    src: &[SpatialShotPoint3D],
-    quota: usize,
-    out: &mut Vec<SpatialShotPoint3D>,
-) {
-    if quota == 0 || src.is_empty() {
-        return;
-    }
-    if src.len() <= quota {
-        out.extend_from_slice(src);
-        return;
-    }
-    if quota == 1 {
-        out.push(src[src.len() / 2]);
-        return;
-    }
-    // `i * (len - 1) / (quota - 1)`：保证首条与末条样本都被保留，避免时间窗尾部热点丢失。
-    for i in 0..quota {
-        let idx = i * (src.len() - 1) / (quota - 1);
-        out.push(src[idx]);
+// Bucket order follows the quota priority, reverse of the paint order.
+fn bucket(kind: u8) -> usize {
+    match kind {
+        KIND_MISS => 0,
+        KIND_KILL => 1,
+        _ => 2,
     }
 }
 
@@ -269,7 +262,10 @@ pub(crate) fn build_spatial_shot_overlay_with_exclusions(
     is_truncated_window: bool,
 ) -> SpatialShotOverlayData {
     let total_events = events.len();
-    if frames.is_empty() || catalog.is_empty() || events.is_empty() {
+    if frames.is_empty() || catalog.is_empty() || events.is_empty()
+        || !frames[0].t_ms.is_finite()
+        || frames.windows(2).any(|w| !w[1].t_ms.is_finite() || w[1].t_ms < w[0].t_ms)
+    {
         return SpatialShotOverlayData {
             points: Vec::new(),
             located_count: 0,
@@ -284,28 +280,21 @@ pub(crate) fn build_spatial_shot_overlay_with_exclusions(
         .filter(|&uid| uid != 0)
         .collect();
 
-    let mut misses = Vec::new();
-    let mut kills = Vec::new();
-    let mut hits = Vec::new();
-
-    for (event_index, e) in events.iter().enumerate() {
+    let locate = |(event_index, e): (usize, &ReplayCombatEvent)| {
         if excluded_after_align.get(event_index).copied().unwrap_or(false) {
-            continue;
+            return None;
         }
         if e.target_uid == 0 || !valid_uids.contains(&e.target_uid) {
-            continue;
+            return None;
         }
         // 未知事件类别（未来新增 kind）不猜测深度，直接跳过。
         if !matches!(e.event_kind, KIND_MISS | KIND_HIT | KIND_KILL) {
-            continue;
+            return None;
         }
-        let Some((cam_pos, target_pos, fb_pitch, fb_yaw)) = pair_event_cam_and_target(frames, e)
-        else {
-            continue;
-        };
+        let (cam_pos, target_pos, fb_pitch, fb_yaw) = pair_event_cam_and_target(frames, e)?;
         let dist_cm = dist3(target_pos, cam_pos);
         if !dist_cm.is_finite() || !(15.0..=20000.0).contains(&dist_cm) {
-            continue;
+            return None;
         }
         let (pitch_deg, yaw_deg) = if e.pitch_centi_deg != 0 || e.yaw_centi_deg != 0 {
             (
@@ -315,7 +304,7 @@ pub(crate) fn build_spatial_shot_overlay_with_exclusions(
         } else if fb_pitch.is_finite() && fb_yaw.is_finite() {
             (fb_pitch, fb_yaw)
         } else {
-            continue;
+            return None;
         };
         let dir = direction_from_pitch_yaw(pitch_deg, yaw_deg);
         let world_pos = [
@@ -324,50 +313,50 @@ pub(crate) fn build_spatial_shot_overlay_with_exclusions(
             cam_pos[2] + dir[2] * dist_cm,
         ];
         if !finite3(world_pos) {
-            continue;
+            return None;
         }
-        let pt = SpatialShotPoint3D {
+        Some(SpatialShotPoint3D {
             world_pos,
             event_kind: e.event_kind,
             t_ms: e.t_offset_ms as f32,
             event_index,
-        };
-        match e.event_kind {
-            KIND_MISS => misses.push(pt),
-            KIND_KILL => kills.push(pt),
-            KIND_HIT => hits.push(pt),
-            _ => unreachable!("未知 event_kind 已在入口过滤"),
-        }
+        })
+    };
+
+    // Count first, then store only selected ranks. This preserves the exact
+    // quotas, first/last timestamps and paint order even for dense sessions.
+    let located = events.iter().enumerate().filter_map(locate);
+    let mut lens = [0usize; 3];
+    for pt in located.clone() {
+        lens[bucket(pt.event_kind)] += 1;
     }
-
-    let located_count = misses.len() + kills.len() + hits.len();
+    let located_count = lens.iter().sum::<usize>();
+    let mut quotas = [lens[0].min(360), lens[1].min(140), lens[2].min(100)];
+    let mut remaining = MAX_SPATIAL_OVERLAY_POINTS - quotas.iter().sum::<usize>();
+    for i in 0..3 {
+        let extra = (lens[i] - quotas[i]).min(remaining);
+        quotas[i] += extra;
+        remaining -= extra;
+    }
+    let mut seen = [0usize; 3];
+    let mut buckets = quotas.map(Vec::with_capacity);
+    for pt in located {
+        let i = bucket(pt.event_kind);
+        let rank = buckets[i].len();
+        let quota = quotas[i];
+        let wanted = if quota <= 1 {
+            lens[i] / 2
+        } else {
+            rank * (lens[i] - 1) / (quota - 1)
+        };
+        if rank < quota && seen[i] == wanted {
+            buckets[i].push(pt);
+        }
+        seen[i] += 1;
+    }
     let mut points = Vec::with_capacity(located_count.min(MAX_SPATIAL_OVERLAY_POINTS));
-
-    if located_count <= MAX_SPATIAL_OVERLAY_POINTS {
-        points.extend(hits);
-        points.extend(kills);
-        points.extend(misses);
-    } else {
-        // 按 360 Miss / 140 Kill / 100 Hit 基础配额分配，富余配额顺序再分配给有剩余的桶
-        let base_caps = [360usize, 140usize, 100usize];
-        let lens = [misses.len(), kills.len(), hits.len()];
-        let mut quotas = [0usize; 3];
-        let mut remaining = MAX_SPATIAL_OVERLAY_POINTS;
-        for i in 0..3 {
-            quotas[i] = lens[i].min(base_caps[i]);
-            remaining -= quotas[i];
-        }
-        for i in 0..3 {
-            if remaining == 0 {
-                break;
-            }
-            let extra = (lens[i] - quotas[i]).min(remaining);
-            quotas[i] += extra;
-            remaining -= extra;
-        }
-        uniform_sample_bucket(&hits, quotas[2], &mut points);
-        uniform_sample_bucket(&kills, quotas[1], &mut points);
-        uniform_sample_bucket(&misses, quotas[0], &mut points);
+    for bucket in buckets.into_iter().rev() {
+        points.extend(bucket);
     }
 
     SpatialShotOverlayData {
@@ -389,7 +378,10 @@ pub(crate) fn paint_spatial_heatmap_3d(
     mode: SpatialOverlayMode,
 ) -> HashSet<usize> {
     let mut drawn = HashSet::new();
-    if mode == SpatialOverlayMode::Off || data.points.is_empty() {
+    let points = &data.points[..data.points.len().min(MAX_SPATIAL_OVERLAY_POINTS)];
+    if mode == SpatialOverlayMode::Off || points.is_empty()
+        || !crate::gui::replay_math::valid_viewport(rect)
+    {
         return drawn;
     }
 
@@ -443,14 +435,14 @@ pub(crate) fn paint_spatial_heatmap_3d(
     };
 
     if mode == SpatialOverlayMode::AllShots {
-        for pt in data.points.iter().filter(|p| p.event_kind == KIND_HIT) {
+        for pt in points.iter().filter(|p| p.event_kind == KIND_HIT) {
             draw_one(pt);
         }
-        for pt in data.points.iter().filter(|p| p.event_kind == KIND_KILL) {
+        for pt in points.iter().filter(|p| p.event_kind == KIND_KILL) {
             draw_one(pt);
         }
     }
-    for pt in data.points.iter().filter(|p| p.event_kind == KIND_MISS) {
+    for pt in points.iter().filter(|p| p.event_kind == KIND_MISS) {
         draw_one(pt);
     }
     drawn

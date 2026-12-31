@@ -25,9 +25,17 @@ pub(super) fn compute_pip_rect(
     header_h: f32,
     offset_from_br: Vec2,
 ) -> (Rect, Vec2) {
+    if !valid_viewport(canvas) || !target_side.is_finite() || target_side <= 0.0
+        || !header_h.is_finite() || header_h < 0.0
+        || canvas.width() <= 12.0 || canvas.height() <= header_h + 12.0
+    {
+        return (Rect::ZERO, Vec2::ZERO);
+    }
+    let offset_from_br = if offset_from_br.is_finite() { offset_from_br } else { Vec2::ZERO };
     let max_w = (canvas.width() - 24.0).max(96.0);
     let max_h = (canvas.height() - header_h - 24.0).max(96.0);
-    let side = target_side.min(max_w).min(max_h);
+    let side = target_side.min(max_w).min(max_h)
+        .min(canvas.width() - 12.0).min(canvas.height() - header_h - 12.0);
     let win_size = Vec2::new(side, side + header_h);
 
     let default_min = Pos2::new(
@@ -121,7 +129,7 @@ impl ReplayTab {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-                                for k in &seq.trace_2d_kills {
+                                for k in seq.trace_2d_kills.iter().take(4096) {
                                     let selected = self.trace2d_selected_kill == Some(k.kill_idx);
                                     let dot_col = kill_class_color(k.classification);
                                     let cls_name = match k.classification {
@@ -220,6 +228,9 @@ pub(super) fn paint_refleks_2d_trace(
     cfg: Trace2DVisualConfig,
     lang: UiLang,
 ) {
+    if !valid_viewport(rect) || !frame.t_ms.is_finite() || !bounds.valid() {
+        return;
+    }
     painter.rect_filled(rect, 0.0, palette::BG_CANVAS);
 
     if seq.trace_2d.is_empty() {
@@ -233,9 +244,7 @@ pub(super) fn paint_refleks_2d_trace(
         return;
     }
 
-    let cur_pt = seq
-        .sample_trace_2d_at(frame.t_ms)
-        .unwrap_or(seq.trace_2d[0]);
+    let Some(cur_pt) = seq.sample_trace_2d_at(frame.t_ms) else { return };
     let center = if cfg.auto_follow {
         [cur_pt.x, cur_pt.y]
     } else {
@@ -251,6 +260,11 @@ pub(super) fn paint_refleks_2d_trace(
     // 1. RefleK's 暗色边界盒（Bounding Box）+ 自适应角度网格
     let box_tl = to_pos(bounds.min_x, bounds.min_y);
     let box_br = to_pos(bounds.min_x + bounds.w, bounds.min_y + bounds.h);
+    if !drawable_point(box_tl) || !drawable_point(box_br)
+        || !drawable_point(to_pos(cur_pt.x, cur_pt.y)) || !drawable_point(to_pos(0.0, 0.0))
+    {
+        return;
+    }
     let box_rect = Rect::from_two_pos(box_tl, box_br);
     painter.rect_filled(
         box_rect,
@@ -271,23 +285,21 @@ pub(super) fn paint_refleks_2d_trace(
             .find(|&s| s * scale >= 34.0)
             .unwrap_or(30.0);
         let grid_col = palette::tint(Color32::WHITE, 22);
-        let mut gx = (bounds.min_x / grid_step_deg).floor() * grid_step_deg;
-        while gx <= bounds.min_x + bounds.w {
+        let first = (bounds.min_x / grid_step_deg).floor() * grid_step_deg;
+        for gx in paint_steps(first, grid_step_deg).take_while(|&v| v <= bounds.min_x + bounds.w) {
             let sx = scr_cx + (gx - center[0]) * scale;
             box_clip.line_segment(
                 [Pos2::new(sx, box_rect.top()), Pos2::new(sx, box_rect.bottom())],
                 Stroke::new(1.0, grid_col),
             );
-            gx += grid_step_deg;
         }
-        let mut gy = (bounds.min_y / grid_step_deg).floor() * grid_step_deg;
-        while gy <= bounds.min_y + bounds.h {
+        let first = (bounds.min_y / grid_step_deg).floor() * grid_step_deg;
+        for gy in paint_steps(first, grid_step_deg).take_while(|&v| v <= bounds.min_y + bounds.h) {
             let sy = scr_cy + (gy - center[1]) * scale;
             box_clip.line_segment(
                 [Pos2::new(box_rect.left(), sy), Pos2::new(box_rect.right(), sy)],
                 Stroke::new(1.0, grid_col),
             );
-            gy += grid_step_deg;
         }
         // 零点微弱十字线
         let origin_p = to_pos(0.0, 0.0);
@@ -357,7 +369,7 @@ pub(super) fn paint_refleks_2d_trace(
                 || (p1.x > rect.right() + cull_pad && p2.x > rect.right() + cull_pad)
                 || (p1.y < rect.top() - cull_pad && p2.y < rect.top() - cull_pad)
                 || (p1.y > rect.bottom() + cull_pad && p2.y > rect.bottom() + cull_pad);
-            if !culled {
+            if !culled && drawable_point(p1) && drawable_point(p2) && p.t_ms.is_finite() {
                 let (t_frac, alpha, width) = if tail_ms.is_finite() {
                     let age_t = ((p.t_ms - tail_start) / denom).clamp(0.0, 1.0);
                     (age_t, age_t.powf(1.65), 0.8 + 1.3 * age_t)
@@ -394,20 +406,16 @@ pub(super) fn paint_refleks_2d_trace(
             Trace2DColorMode::RefleksBlueRed => end_red,
             Trace2DColorMode::VelocityHeat => aimlabs_speed_gradient_color(cur_pt.speed_deg_s),
         };
-        painter.line_segment(
-            [p_prev, p_cur],
-            Stroke::new(
-                1.6,
-                palette::tint(last_col, 235),
-            ),
-        );
+        if drawable_point(p_prev) {
+            painter.line_segment([p_prev, p_cur], Stroke::new(1.6, palette::tint(last_col, 235)));
+        }
     }
 
     // 3. 真实 3D 靶标在 2D 角度平面上的半透明投影圈（对齐 RefleK's 目标投影层）
     let guide_target = seq.resolve_guide_target(frame);
     let next_kill_uid = guide_target.and_then(|(u, _, is_k)| if is_k { Some(u) } else { None });
     if cfg.show_targets {
-        for &(uid, pos) in &frame.targets {
+        for &(uid, pos) in frame.targets.iter().take(1024) {
             let Some(meta) = seq.target_meta(uid) else {
                 continue;
             };
@@ -420,6 +428,9 @@ pub(super) fn paint_refleks_2d_trace(
             let sc = to_pos(tx, ty);
             let rx_px = (ang_rx * scale).max(4.0);
             let ry_px = (ang_ry * scale).max(4.0);
+            if !drawable_point(sc) || rx_px > 1.0e9 || ry_px > 1.0e9 {
+                continue;
+            }
             let is_focus = uid == frame.primary_uid || next_kill_uid == Some(uid);
             let fill = if is_focus {
                 palette::tint(Color32::WHITE, 44)
@@ -467,13 +478,18 @@ pub(super) fn paint_refleks_2d_trace(
                 4.5,
                 palette::tint(h_col, 105),
             );
-            for i in (k.start_idx + 1)..=k.end_idx {
+            for i in ((k.start_idx + 1)..=k.end_idx).take(8192) {
                 let p1 = to_pos(seq.trace_2d[i - 1].x, seq.trace_2d[i - 1].y);
                 let p2 = to_pos(seq.trace_2d[i].x, seq.trace_2d[i].y);
-                painter.line_segment([p1, p2], h_stroke);
+                if drawable_point(p1) && drawable_point(p2) {
+                    painter.line_segment([p1, p2], h_stroke);
+                }
             }
             let sp = to_pos(seq.trace_2d[k.start_idx].x, seq.trace_2d[k.start_idx].y);
             let ep = to_pos(seq.trace_2d[k.end_idx].x, seq.trace_2d[k.end_idx].y);
+            if !drawable_point(sp) || !drawable_point(ep) {
+                return;
+            }
             painter.circle_filled(sp, 3.5, h_col);
             painter.circle_filled(ep, 5.5, h_col);
             painter.circle_stroke(
@@ -502,7 +518,7 @@ pub(super) fn paint_refleks_2d_trace(
                     } else {
                         GUIDE_LINE_COLOR
                     };
-                    draw_dashed_line(
+                    paint_guide_dashes(
                         painter,
                         cur_screen,
                         tp,
@@ -518,7 +534,9 @@ pub(super) fn paint_refleks_2d_trace(
     // 6. 起点蓝点 & 离散战斗事件标记（Miss/Kill 全量，Hit 超过 250 个自动抽稀）
     if cfg.trail_scope == Trace2DTrailScope::Full && count >= 2 {
         let fp = to_pos(seq.trace_2d[start_idx].x, seq.trace_2d[start_idx].y);
-        painter.circle_filled(fp, 2.5, accent_col);
+        if drawable_point(fp) {
+            painter.circle_filled(fp, 2.5, accent_col);
+        }
     }
 
     if cfg.click_mode != Trace2DClickMode::None {
@@ -531,8 +549,12 @@ pub(super) fn paint_refleks_2d_trace(
         let hit_stride = (hit_total / 250).max(1);
         let mut hit_seen = 0usize;
 
+        let mut remaining = 8192;
         for e in &seq.trace_2d_events {
-            if e.t_ms > frame.t_ms || e.t_ms < tail_start {
+            if remaining == 0 {
+                break;
+            }
+            if !e.t_ms.is_finite() || e.t_ms > frame.t_ms || e.t_ms < tail_start {
                 continue;
             }
             if cfg.click_mode == Trace2DClickMode::KillsAndMisses && e.event_kind == KIND_HIT {
@@ -565,20 +587,22 @@ pub(super) fn paint_refleks_2d_trace(
                 }
                 _ => {
                     hit_seen += 1;
-                    if hit_seen.is_multiple_of(hit_stride) {
-                        painter.circle_filled(
-                            ep,
-                            2.2,
-                            palette::tint(Color32::from_rgb(248, 250, 252), a_u8),
-                        );
-                        painter.circle_stroke(
-                            ep,
-                            2.2,
-                            Stroke::new(0.8, palette::tint(Color32::from_rgb(15, 23, 42), a_u8)),
-                        );
+                    if !hit_seen.is_multiple_of(hit_stride) {
+                        continue;
                     }
+                    painter.circle_filled(
+                        ep,
+                        2.2,
+                        palette::tint(Color32::from_rgb(248, 250, 252), a_u8),
+                    );
+                    painter.circle_stroke(
+                        ep,
+                        2.2,
+                        Stroke::new(0.8, palette::tint(Color32::from_rgb(15, 23, 42), a_u8)),
+                    );
                 }
             }
+            remaining -= 1;
         }
     }
 
@@ -626,6 +650,9 @@ pub(super) fn paint_pip_target_micro_window(
     highlight_border: bool,
 ) {
     let PipRects { pip_rect, header_rect, size_btn_rect, close_btn_rect } = rects;
+    if ![pip_rect, header_rect, size_btn_rect, close_btn_rect].into_iter().all(valid_viewport) {
+        return;
+    }
     let lang = content.lang;
     // 柔阴影
     let shadow_rect = pip_rect.translate(Vec2::new(0.0, 4.0)).expand(2.0);
@@ -709,6 +736,9 @@ fn paint_target_plane(
     compact: bool,
 ) {
     let ReplayFramePaint { seq, frame, trail_ms, vis_cfg, lang } = content;
+    if !valid_viewport(rect) || !frame.t_ms.is_finite() || !trail_ms.is_finite() {
+        return;
+    }
     painter.rect_filled(rect, 0.0, Color32::from_rgb(13, 15, 19));
     let center = rect.center();
 
@@ -743,7 +773,7 @@ fn paint_target_plane(
             28,
         );
     }
-    draw_dashed_line(
+    paint_guide_dashes(
         painter,
         Pos2::new(rect.left(), center.y),
         Pos2::new(rect.right(), center.y),
@@ -751,7 +781,7 @@ fn paint_target_plane(
         6.0,
         6.0,
     );
-    draw_dashed_line(
+    paint_guide_dashes(
         painter,
         Pos2::new(center.x, rect.top()),
         Pos2::new(center.x, rect.bottom()),
@@ -780,14 +810,12 @@ fn paint_target_plane(
     // (du, dv) Aimlabs 连续渐变轨迹
     let start = (frame.t_ms - trail_ms).max(0.0);
     let mut prev: Option<(Pos2, InterpolatedFrame)> = None;
-    let mut t = start;
-    while t <= frame.t_ms + 0.01 {
+    for t in paint_steps(start, 4.0).take_while(|&t| t <= frame.t_ms + 0.01) {
         let Some(sample) = seq.sample_at(t) else {
             break;
         };
         let Some(target_pos) = sample.target_pos(active_uid) else {
             prev = None;
-            t += 4.0;
             continue;
         };
         let off = project_ray_to_target_plane(
@@ -796,7 +824,8 @@ fn paint_target_plane(
             sample.pitch_deg,
             sample.yaw_deg,
         );
-        let screen = off.map(|o| Pos2::new(center.x + o.x * scale, center.y - o.y * scale));
+        let screen = off.map(|o| Pos2::new(center.x + o.x * scale, center.y - o.y * scale))
+            .filter(|&p| drawable_point(p));
         if let (Some((a, prev_sample)), Some(b)) = (prev, screen) {
             let speed = angular_speed_deg_s(&prev_sample, &sample);
             let recency = ((t - start) / trail_ms.max(1.0)).clamp(0.0, 1.0);
@@ -813,7 +842,6 @@ fn paint_target_plane(
             );
         }
         prev = screen.map(|p| (p, sample));
-        t += 4.0;
     }
 
     // 当前准星位置 & 准心到靶心引导线
@@ -826,7 +854,7 @@ fn paint_target_plane(
         ) {
             let p = Pos2::new(center.x + off.x * scale, center.y - off.y * scale);
             if vis_cfg.show_next_kill_line && (p - center).length() > 4.0 {
-                draw_dashed_line(
+                paint_guide_dashes(
                     painter,
                     p,
                     center,
@@ -861,11 +889,11 @@ fn paint_target_plane(
         }
     }
 
-    for e in &seq.events {
+    for e in seq.events.iter().filter(|e| {
         let t = e.t_offset_ms as f32;
-        if t > frame.t_ms || t < frame.t_ms - trail_ms.max(150.0) {
-            continue;
-        }
+        t <= frame.t_ms && t >= frame.t_ms - trail_ms.max(150.0)
+    }).take(4096) {
+        let t = e.t_offset_ms as f32;
         let p = Pos2::new(
             center.x + (e.plane_du_mm as f32 / 10.0) * scale,
             center.y - (e.plane_dv_mm as f32 / 10.0) * scale,

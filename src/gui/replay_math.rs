@@ -73,7 +73,40 @@ pub struct RoomBoundsCm {
 /// 将任意角度折算到 `[-180, 180)` 区间，用于处理偏航角跨越 `±180°` 边界。
 #[inline]
 pub fn wrap_angle_180(deg: f32) -> f32 {
-    (deg + 180.0).rem_euclid(360.0) - 180.0
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    // Large f32 values can absorb the 180° bias. Preserve the original
+    // arithmetic (and its rounding) throughout the normal replay range.
+    let deg = reduce_large_angle(deg);
+    let wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped >= 180.0 { -180.0 } else { wrapped }
+}
+
+#[inline]
+fn reduce_large_angle(deg: f32) -> f32 {
+    if deg.abs() >= 1_048_576.0 { deg % 360.0 } else { deg }
+}
+
+#[inline]
+pub(crate) fn drawable_point(p: Pos2) -> bool {
+    // Leave headroom for differences, squared lengths and tessellation.
+    p.x.abs() <= 1.0e9 && p.y.abs() <= 1.0e9
+}
+
+#[inline]
+pub(crate) fn valid_viewport(rect: Rect) -> bool {
+    drawable_point(rect.min) && drawable_point(rect.max)
+        && rect.width() >= 1.0 && rect.height() >= 1.0
+        && rect.width() <= 65_536.0 && rect.height() <= 65_536.0
+}
+
+#[inline]
+fn focal_length(viewport: Rect, hfov_deg: f32) -> Option<f32> {
+    if !valid_viewport(viewport) || !hfov_deg.is_finite() {
+        return None;
+    }
+    Some(viewport.width() * 0.5 / (hfov_deg.clamp(20.0, 150.0).to_radians() * 0.5).tan())
 }
 
 /// 判断同一 `target_uid` 在相邻两帧之间是否发生击杀后的池化瞬移重生。
@@ -132,14 +165,11 @@ impl Default for TraceBounds2D {
 impl TraceBounds2D {
     /// 从 2D 轨迹点集计算包围盒，四周保留适度留白并保证最小跨度。
     pub fn from_points(points: &[TracePoint2D]) -> Self {
-        if points.is_empty() {
-            return Self::default();
-        }
-        let mut min_x = points[0].x;
-        let mut max_x = points[0].x;
-        let mut min_y = points[0].y;
-        let mut max_y = points[0].y;
-        for p in points {
+        let mut valid = points.iter().filter(|p| p.x.is_finite() && p.y.is_finite());
+        let Some(first) = valid.next() else { return Self::default() };
+        let (mut min_x, mut max_x) = (first.x, first.x);
+        let (mut min_y, mut max_y) = (first.y, first.y);
+        for p in valid {
             min_x = min_x.min(p.x);
             max_x = max_x.max(p.x);
             min_y = min_y.min(p.y);
@@ -156,6 +186,9 @@ impl TraceBounds2D {
         let mut h = max_y - min_y;
         let cx = (min_x + max_x) * 0.5;
         let cy = (min_y + max_y) * 0.5;
+        if ![w, h, cx, cy].into_iter().all(f32::is_finite) {
+            return Self::default();
+        }
         if w < 2.0 {
             w = 2.0;
             min_x = cx - 1.0;
@@ -174,14 +207,25 @@ impl TraceBounds2D {
         }
     }
 
+    pub(crate) fn valid(self) -> bool {
+        self.w > 0.0 && self.h > 0.0
+            && [self.min_x, self.min_y, self.min_x + self.w, self.min_y + self.h, self.cx, self.cy]
+                .into_iter().all(f32::is_finite)
+    }
+
     /// 合并两个 2D 包围盒（用于双局并排对比时保持相同空间比例）。
     pub fn merge(a: Self, b: Self) -> Self {
+        if !a.valid() { return if b.valid() { b } else { Self::default() }; }
+        if !b.valid() { return a; }
         let min_x = a.min_x.min(b.min_x);
         let min_y = a.min_y.min(b.min_y);
         let max_x = (a.min_x + a.w).max(b.min_x + b.w);
         let max_y = (a.min_y + a.h).max(b.min_y + b.h);
         let w = (max_x - min_x).max(2.0);
         let h = (max_y - min_y).max(2.0);
+        if !w.is_finite() || !h.is_finite() {
+            return Self::default();
+        }
         Self {
             min_x,
             min_y,
@@ -196,10 +240,16 @@ impl TraceBounds2D {
 /// 将 2D 角度坐标映射到画布像素的自适应缩放比例（对齐 RefleK's `fitScale`）。
 #[inline]
 pub fn trace_fit_scale(canvas_w: f32, canvas_h: f32, bounds: TraceBounds2D, zoom: f32) -> f32 {
+    if !bounds.valid() || !canvas_w.is_finite() || !canvas_h.is_finite()
+        || canvas_w <= 0.0 || canvas_h <= 0.0 || !zoom.is_finite()
+    {
+        return 1.0;
+    }
     let pad = 16.0;
     let sx = (canvas_w - pad * 2.0).max(16.0) / bounds.w.max(0.1);
     let sy = (canvas_h - pad * 2.0).max(16.0) / bounds.h.max(0.1);
-    sx.min(sy) * 0.90 * zoom.clamp(0.2, 40.0)
+    let scale = sx.min(sy) * 0.90 * zoom.clamp(0.2, 40.0);
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
 /// 2D 轨迹上的离散战斗事件点（命中 / 空枪 / 击杀）。
@@ -367,7 +417,13 @@ impl ReplayPerformance {
             is_beam: beam,
             ..Default::default()
         };
-        if seq.duration_ms == 0 {
+        // Never materialize a dense plot across a corrupt multi-day clock.
+        // The recorder normally retains 160 s. Allow up to an hour of coverage.
+        const MAX_PLOT_SPAN_MS: u32 = 3_600_000;
+        if seq.duration_ms == 0
+            || seq.frames.iter().any(|f| !f.t_ms.is_finite() || f.t_ms < 0.0)
+            || seq.frames.windows(2).any(|w| w[1].t_ms < w[0].t_ms)
+        {
             return out;
         }
 
@@ -413,7 +469,7 @@ impl ReplayPerformance {
             (f.t_ms.ceil() as u32).min(seq.duration_ms)
         });
         let start = seq.frames.first().map_or(0, |f| f.t_ms.max(0.0) as u32);
-        if !evidence.is_empty() && seq.duration_ms >= 5000 && end.saturating_sub(start) >= 10_000 {
+        if !evidence.is_empty() && (10_000..=MAX_PLOT_SPAN_MS).contains(&end.saturating_sub(start)) {
             let mut win_samples: Vec<(f32, f32)> = Vec::new();
             let (mut lo, mut hi, mut sum) = (0, 0, 0.0);
             for a in (start..=end - 5000).step_by(500) {
@@ -468,13 +524,27 @@ impl ReplayPerformance {
         } else if !beam && !evidence.is_empty() {
             frame_runs.push((0.0, dur_f));
         }
-        if frame_runs.is_empty() {
+        if frame_runs.is_empty()
+            || frame_runs.iter().map(|(a, b)| b - a).sum::<f32>() > MAX_PLOT_SPAN_MS as f32
+        {
             return out;
         }
 
         const STEP_MS: f32 = 250.0;
         let half_w = if beam { 1000.0_f32 } else { 1500.0_f32 };
 
+        // Sorted slices keep the original summation order without cloning or
+        // rescanning a full 500 Hz run at every plot sample.
+        let segment_evidence = |start: f32, end: f32| {
+            let lo = evidence.partition_point(|e| e.0 < start - 1e-3);
+            let hi = evidence.partition_point(|e| e.0 <= end + 1e-3);
+            &evidence[lo..hi]
+        };
+        fn kernel_evidence(ev: &[(f32, f32)], t: f32, half: f32) -> &[(f32, f32)] {
+            let lo = ev.partition_point(|e| t - e.0 >= half);
+            let hi = ev.partition_point(|e| e.0 - t < half);
+            &ev[lo..hi]
+        }
         let build_grid = |seg_start: f32, seg_end: f32| -> Vec<f32> {
             let mut grid = Vec::new();
             let mut t = seg_start;
@@ -488,16 +558,12 @@ impl ReplayPerformance {
 
         if beam {
             for (seg_start, seg_end) in frame_runs {
-                let seg_ev: Vec<(f32, f32)> = evidence
-                    .iter()
-                    .copied()
-                    .filter(|(et, _)| *et >= seg_start - 1e-3 && *et <= seg_end + 1e-3)
-                    .collect();
+                let seg_ev = segment_evidence(seg_start, seg_end);
                 let mut cur_seg = Vec::new();
                 for t in build_grid(seg_start, seg_end) {
                     let mut num = 0.0_f32;
                     let mut den = 0.0_f32;
-                    for &(et, val) in &seg_ev {
+                    for &(et, val) in kernel_evidence(seg_ev, t, half_w) {
                         let d = (et - t).abs();
                         if d < half_w {
                             let w = 1.0 - d / half_w;
@@ -524,11 +590,7 @@ impl ReplayPerformance {
             let mut raw_runs: Vec<Vec<(f32, f32)>> = Vec::with_capacity(frame_runs.len());
             let mut max_abs = 0.0_f32;
             for (seg_start, seg_end) in frame_runs {
-                let seg_ev: Vec<(f32, f32)> = evidence
-                    .iter()
-                    .copied()
-                    .filter(|(et, _)| *et >= seg_start - 1e-3 && *et <= seg_end + 1e-3)
-                    .collect();
+                let seg_ev = segment_evidence(seg_start, seg_end);
                 let mut cur_raw = Vec::new();
                 for t in build_grid(seg_start, seg_end) {
                     let area_sec = triangular_kernel_area_sec(t, half_w, seg_start, seg_end);
@@ -536,7 +598,7 @@ impl ReplayPerformance {
                         continue;
                     }
                     let mut num = 0.0_f32;
-                    for &(et, val) in &seg_ev {
+                    for &(et, val) in kernel_evidence(seg_ev, t, half_w) {
                         let d = (et - t).abs();
                         if d < half_w {
                             num += (1.0 - d / half_w) * val;
@@ -581,9 +643,8 @@ impl ReplayPerformance {
 /// KovaaK's 很多场景的 `[Map Data]` 带 10m 级天空盒/背景巨板；若把它们并入靶室包围盒，
 /// 地板会瞬间掉到 -10m，3D 背景比例完全失真。这里按相机首帧做一次局部过滤。
 fn is_local_map_box(b: &ReplayMapBox, cam0: [f32; 3]) -> bool {
-    let cx = (b.min_cm[0] + b.max_cm[0]) as f32 * 0.5;
-    let cy = (b.min_cm[1] + b.max_cm[1]) as f32 * 0.5;
-    let cz = (b.min_cm[2] + b.max_cm[2]) as f32 * 0.5;
+    let midpoint = |i: usize| (i64::from(b.min_cm[i]) + i64::from(b.max_cm[i])) as f32 * 0.5;
+    let (cx, cy, cz) = (midpoint(0), midpoint(1), midpoint(2));
     (cx - cam0[0]).abs() <= 2_500.0
         && (cy - cam0[1]).abs() <= 2_500.0
         && cz >= cam0[2] - 600.0
@@ -593,6 +654,21 @@ fn is_local_map_box(b: &ReplayMapBox, cam0: [f32; 3]) -> bool {
 impl ReplaySequence {
     /// 从侧车文件结构重建序列（O(帧数 × 目标数)）。
     pub fn build(replay: &SessionReplayData) -> Self {
+        // Bound expansion of a single inherited alive list across a long replay.
+        // Retain up to ten minutes at 500 Hz, well above the recorder's 160 s.
+        const MAX_ROWS: usize = 300_001;
+        let sequence_id = NEXT_REPLAY_SEQUENCE_ID.fetch_add(1, Ordering::Relaxed);
+        let unsupported = || Self { sequence_id, ..Self::default() };
+        if replay.frames.len() > MAX_ROWS || replay.events.len() > MAX_ROWS
+            || replay.cam_keys.len() > MAX_ROWS || replay.target_catalog.len() > 65_536
+        {
+            return unsupported();
+        }
+        let mut remaining_targets = MAX_ROWS * crate::types::MAX_TRACKED_BOTS;
+        let mut anchors = HashMap::new();
+        for meta in &replay.target_catalog {
+            anchors.entry(meta.target_uid).or_insert(meta.anchor_pos_cm);
+        }
         let mut frames = Vec::with_capacity(replay.frames.len());
         let mut alive: Vec<u16> = Vec::new();
         let mut last_t: u32 = 0;
@@ -617,6 +693,9 @@ impl ReplaySequence {
         for frame in &replay.frames {
             last_t = last_t.saturating_add(frame.dt_ms() as u32);
             if !frame.alive_uids().is_empty() {
+                if frame.alive_uids().len() > 65_536 {
+                    return unsupported();
+                }
                 alive.clear();
                 alive.extend_from_slice(frame.alive_uids());
                 alive.sort_unstable();
@@ -641,18 +720,17 @@ impl ReplaySequence {
                 .map(|(_, p)| *p)
                 .unwrap_or([0.0; 3]);
 
+            if alive.len() > remaining_targets || alive.len() > 1024 {
+                return unsupported();
+            }
+            remaining_targets -= alive.len();
             let mut targets = Vec::with_capacity(alive.len());
             for &uid in &alive {
-                let mut pos = replay
-                    .target_catalog
-                    .iter()
-                    .find(|meta| meta.target_uid == uid)
-                    .map(|meta| meta.anchor_pos_cm)
-                    .unwrap_or([0; 3]);
+                let mut pos = anchors.get(&uid).copied().unwrap_or([0; 3]);
                 if let Some(&[dx, dy, dz]) = last_target_deltas.get(&uid) {
-                    pos[0] += dx;
-                    pos[1] += dy;
-                    pos[2] += dz;
+                    pos[0] = pos[0].saturating_add(dx);
+                    pos[1] = pos[1].saturating_add(dy);
+                    pos[2] = pos[2].saturating_add(dz);
                 }
                 targets.push((
                     uid,
@@ -693,7 +771,7 @@ impl ReplaySequence {
         let trace_2d_kills = analyze_trace_2d_kills(&trace_2d, &events);
 
         Self {
-            sequence_id: NEXT_REPLAY_SEQUENCE_ID.fetch_add(1, Ordering::Relaxed),
+            sequence_id,
             scenario_name: replay.scenario_name.clone(),
             duration_ms: replay.duration_ms,
             base_interval_ms: replay.base_interval_ms,
@@ -928,13 +1006,17 @@ impl ReplaySequence {
         if raw_end <= 0.0 || raw_start >= dur {
             return None;
         }
-        let s = raw_start.clamp(0.0, dur) as f32;
-        let e = raw_end.clamp(s as f64, dur) as f32;
+        // Rounding a large start to f32 first can put the lower clamp bound
+        // above the exact u32 duration, even when raw_start < dur.
+        let start = raw_start.clamp(0.0, dur);
+        let s = start as f32;
+        let e = raw_end.clamp(start, dur) as f32;
         (e > s + 50.0).then_some((s, e))
     }
 
     pub fn is_playable(&self) -> bool {
         self.frames.len() >= 2 && self.duration_ms > 0
+            && self.frames[0].t_ms < self.frames[self.frames.len() - 1].t_ms
     }
 
     /// 按 UID 查询目标几何元数据
@@ -1001,6 +1083,11 @@ impl ReplaySequence {
         half_w_cm: f32,
         half_h_cm: f32,
     ) -> Option<(f32, f32, f32, f32)> {
+        if ![cur_x, frame.yaw_deg, half_w_cm, half_h_cm].into_iter().all(f32::is_finite)
+            || half_w_cm <= 0.0 || half_h_cm <= 0.0
+        {
+            return None;
+        }
         let rel = sub3(target_pos, frame.cam_pos);
         let dist = dot3(rel, rel).sqrt();
         if !dist.is_finite() || dist <= 1.0 {
@@ -1037,18 +1124,23 @@ impl ReplaySequence {
 /// 角度最短路径线性插值（处理 `-180°/ +180°` 边界跨越）。
 #[inline]
 pub fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || !t.is_finite() {
+        return 0.0;
+    }
+    let (a, b) = (reduce_large_angle(a), reduce_large_angle(b));
     let mut diff = (b - a) % 360.0;
     if diff > 180.0 {
         diff -= 360.0;
     } else if diff < -180.0 {
         diff += 360.0;
     }
-    a + diff * t
+    let angle = a + diff * t;
+    if angle.is_finite() { angle } else { a }
 }
 
 /// 根据任意浮点播放时间插值出瞬时 3D 状态。
 pub fn sample_replay_at(seq: &ReplaySequence, playhead_ms: f32) -> Option<InterpolatedFrame> {
-    if seq.frames.is_empty() {
+    if seq.frames.is_empty() || !playhead_ms.is_finite() {
         return None;
     }
     let clamped_t = playhead_ms.clamp(0.0, seq.duration_ms as f32);
@@ -1059,6 +1151,11 @@ pub fn sample_replay_at(seq: &ReplaySequence, playhead_ms: f32) -> Option<Interp
     let f0 = &seq.frames[idx];
     let f1 = seq.frames.get(idx + 1).unwrap_or(f0);
 
+    if ![f0.t_ms, f1.t_ms, f0.pitch_deg, f1.pitch_deg, f0.yaw_deg, f1.yaw_deg]
+        .into_iter().all(f32::is_finite) || f1.t_ms < f0.t_ms
+    {
+        return None;
+    }
     let span = f1.t_ms - f0.t_ms;
     let alpha = if span > 0.001 {
         ((clamped_t - f0.t_ms) / span).clamp(0.0, 1.0)
@@ -1075,6 +1172,9 @@ pub fn sample_replay_at(seq: &ReplaySequence, playhead_ms: f32) -> Option<Interp
     };
 
     let cam_pos = lerp3(f0.cam_pos, f1.cam_pos);
+    if !cam_pos.into_iter().all(f32::is_finite) {
+        return None;
+    }
     let pitch_deg = lerp_angle_deg(f0.pitch_deg, f1.pitch_deg, alpha);
     let yaw_deg = lerp_angle_deg(f0.yaw_deg, f1.yaw_deg, alpha);
 
@@ -1085,7 +1185,9 @@ pub fn sample_replay_at(seq: &ReplaySequence, playhead_ms: f32) -> Option<Interp
             // 击杀瞬移重生或目标消失时禁止帧间插值：保持在原位直到下一帧瞬间切换/消失
             _ => p0,
         };
-        targets.push((uid, pos));
+        if pos.into_iter().all(f32::is_finite) {
+            targets.push((uid, pos));
+        }
     }
 
     Some(InterpolatedFrame {
@@ -1101,8 +1203,12 @@ pub fn sample_replay_at(seq: &ReplaySequence, playhead_ms: f32) -> Option<Interp
 /// UE4 左手坐标系（+X 前, +Y 右, +Z 上）下的相机方向基向量 `(Forward, Right, Up)`。
 #[inline]
 pub fn camera_basis_ue4(pitch_deg: f32, yaw_deg: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
-    let (sp, cp) = pitch_deg.to_radians().sin_cos();
-    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    if !pitch_deg.is_finite() || !yaw_deg.is_finite() {
+        // Zero depth rejects the entire projection without fabricating a view.
+        return ([0.0; 3], [0.0; 3], [0.0; 3]);
+    }
+    let (sp, cp) = reduce_large_angle(pitch_deg).to_radians().sin_cos();
+    let (sy, cy) = reduce_large_angle(yaw_deg).to_radians().sin_cos();
 
     let forward = [cp * cy, cp * sy, sp];
     let right = [-sy, cy, 0.0];
@@ -1139,14 +1245,13 @@ pub fn project_world_to_screen(
     let cam_x = dot3(rel, right);
     let cam_y = dot3(rel, up);
 
-    let half_w = viewport.width() * 0.5;
-    let hfov = hfov_deg.clamp(20.0, 150.0);
-    let focal_px = half_w / (hfov.to_radians() * 0.5).tan();
+    let focal_px = focal_length(viewport, hfov_deg)?;
 
     let screen_x = viewport.center().x + (cam_x / depth) * focal_px;
     let screen_y = viewport.center().y - (cam_y / depth) * focal_px;
 
-    Some((Pos2::new(screen_x, screen_y), depth, focal_px))
+    let p = Pos2::new(screen_x, screen_y);
+    drawable_point(p).then_some((p, depth, focal_px))
 }
 
 /// 将 3D 世界空间线段 `[world_a, world_b]` 在相机近裁剪面 `depth = NEAR_PLANE_CM` 处做精确裁剪后再投影到屏幕。
@@ -1169,7 +1274,7 @@ pub fn project_world_segment_clipped(
 
     let mut a = to_cam(world_a);
     let mut b = to_cam(world_b);
-    if !a[2].is_finite() || !b[2].is_finite() {
+    if !a.into_iter().chain(b).all(f32::is_finite) || !(a[2] - b[2]).is_finite() {
         return None;
     }
     if a[2] < NEAR_PLANE_CM && b[2] < NEAR_PLANE_CM {
@@ -1191,15 +1296,13 @@ pub fn project_world_segment_clipped(
         ];
     }
 
-    let half_w = viewport.width() * 0.5;
-    let hfov = hfov_deg.clamp(20.0, 150.0);
-    let focal_px = half_w / (hfov.to_radians() * 0.5).tan();
+    let focal_px = focal_length(viewport, hfov_deg)?;
     let cx = viewport.center().x;
     let cy = viewport.center().y;
 
     let pa = Pos2::new(cx + (a[0] / a[2]) * focal_px, cy - (a[1] / a[2]) * focal_px);
     let pb = Pos2::new(cx + (b[0] / b[2]) * focal_px, cy - (b[1] / b[2]) * focal_px);
-    Some([pa, pb])
+    (pa != pb && drawable_point(pa) && drawable_point(pb)).then_some([pa, pb])
 }
 
 /// 将 3D 世界空间凸多边形（如一面墙或地板四边形）在相机近裁剪面 `depth = NEAR_PLANE_CM` 处用
@@ -1212,7 +1315,10 @@ pub fn project_world_polygon_clipped(
     hfov_deg: f32,
     viewport: Rect,
 ) -> Vec<Pos2> {
-    if poly.len() < 3 {
+    let Some(focal_px) = focal_length(viewport, hfov_deg) else {
+        return Vec::new();
+    };
+    if !(3..=4096).contains(&poly.len()) {
         return Vec::new();
     }
     let (fwd, right, up) = camera_basis_ue4(pitch_deg, yaw_deg);
@@ -1224,6 +1330,9 @@ pub fn project_world_polygon_clipped(
         })
         .collect();
 
+    if !cam_pts.iter().flatten().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
     let mut clipped: Vec<[f32; 3]> = Vec::with_capacity(cam_pts.len() + 2);
     for i in 0..cam_pts.len() {
         let curr = cam_pts[i];
@@ -1232,7 +1341,11 @@ pub fn project_world_polygon_clipped(
         let prev_in = prev[2] >= NEAR_PLANE_CM;
 
         if curr_in != prev_in {
-            let t = (NEAR_PLANE_CM - prev[2]) / (curr[2] - prev[2]);
+            let span = curr[2] - prev[2];
+            if !span.is_finite() {
+                return Vec::new();
+            }
+            let t = (NEAR_PLANE_CM - prev[2]) / span;
             clipped.push([
                 prev[0] + (curr[0] - prev[0]) * t,
                 prev[1] + (curr[1] - prev[1]) * t,
@@ -1248,16 +1361,24 @@ pub fn project_world_polygon_clipped(
         return Vec::new();
     }
 
-    let half_w = viewport.width() * 0.5;
-    let hfov = hfov_deg.clamp(20.0, 150.0);
-    let focal_px = half_w / (hfov.to_radians() * 0.5).tan();
-    let cx = viewport.center().x;
-    let cy = viewport.center().y;
-
-    clipped
-        .into_iter()
-        .map(|p| Pos2::new(cx + (p[0] / p[2]) * focal_px, cy - (p[1] / p[2]) * focal_px))
-        .collect()
+    let center = viewport.center();
+    let mut points = Vec::with_capacity(clipped.len());
+    for p in clipped {
+        let pos = Pos2::new(center.x + (p[0] / p[2]) * focal_px, center.y - (p[1] / p[2]) * focal_px);
+        if !drawable_point(pos) {
+            return Vec::new();
+        }
+        if points.last() != Some(&pos) {
+            points.push(pos);
+        }
+    }
+    if points.first() == points.last() {
+        points.pop();
+    }
+    let area2: f64 = points.iter().zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| a.x as f64 * b.y as f64 - a.y as f64 * b.x as f64)
+        .sum();
+    if area2 == 0.0 { Vec::new() } else { points }
 }
 
 /// 世界方向（单位向量）在指定视口下的投影，用于天球网格 / 无限远锚点。
@@ -1275,12 +1396,11 @@ pub fn project_direction_to_screen(
     }
     let cam_x = dot3(dir, right);
     let cam_y = dot3(dir, up);
-    let half_w = viewport.width() * 0.5;
-    let hfov = hfov_deg.clamp(20.0, 150.0);
-    let focal_px = half_w / (hfov.to_radians() * 0.5).tan();
+    let focal_px = focal_length(viewport, hfov_deg)?;
     let screen_x = viewport.center().x + (cam_x / depth) * focal_px;
     let screen_y = viewport.center().y - (cam_y / depth) * focal_px;
-    Some((Pos2::new(screen_x, screen_y), depth))
+    let p = Pos2::new(screen_x, screen_y);
+    drawable_point(p).then_some((p, depth))
 }
 
 /// 由俯仰/偏航角构造 UE4 单位视线向量。
@@ -1299,7 +1419,7 @@ pub fn sightline_angle_to_target_deg(
 ) -> f32 {
     let rel = sub3(target_pos, cam_pos);
     let len = dot3(rel, rel).sqrt();
-    if len <= 1e-3 {
+    if !len.is_finite() || !pitch_deg.is_finite() || !yaw_deg.is_finite() || len <= 1e-3 {
         return 0.0;
     }
     let dir = direction_from_pitch_yaw(pitch_deg, yaw_deg);
@@ -1316,7 +1436,7 @@ pub fn project_ray_to_target_plane(
 ) -> Option<Vec2> {
     let to_target = sub3(target_pos, cam_pos);
     let dist_sq = dot3(to_target, to_target);
-    if dist_sq < 1.0 {
+    if !dist_sq.is_finite() || dist_sq < 1.0 {
         return None;
     }
     let dist = dist_sq.sqrt();
@@ -1340,7 +1460,7 @@ pub fn project_ray_to_target_plane(
 
     let ray_dir = direction_from_pitch_yaw(ray_pitch_deg, ray_yaw_deg);
     let cos_theta = dot3(ray_dir, target_dir);
-    if cos_theta <= 0.1 {
+    if !cos_theta.is_finite() || cos_theta <= 0.1 {
         return None;
     }
 
@@ -1360,17 +1480,20 @@ pub fn project_ray_to_target_plane(
 #[inline]
 pub fn angular_speed_deg_s(prev: &InterpolatedFrame, curr: &InterpolatedFrame) -> f32 {
     let dt_ms = curr.t_ms - prev.t_ms;
-    if dt_ms <= 0.5 {
+    if !dt_ms.is_finite() || dt_ms <= 0.5
+        || ![prev.pitch_deg, curr.pitch_deg, prev.yaw_deg, curr.yaw_deg].into_iter().all(f32::is_finite)
+    {
         return 0.0;
     }
-    let d_pitch = curr.pitch_deg - prev.pitch_deg;
-    let mut d_yaw = (curr.yaw_deg - prev.yaw_deg) % 360.0;
+    let pitch = reduce_large_angle(prev.pitch_deg);
+    let d_pitch = reduce_large_angle(curr.pitch_deg) - pitch;
+    let mut d_yaw = (reduce_large_angle(curr.yaw_deg) - reduce_large_angle(prev.yaw_deg)) % 360.0;
     if d_yaw > 180.0 {
         d_yaw -= 360.0;
     } else if d_yaw < -180.0 {
         d_yaw += 360.0;
     }
-    let d_yaw_eff = d_yaw * prev.pitch_deg.to_radians().cos();
+    let d_yaw_eff = d_yaw * pitch.to_radians().cos();
     let ang = (d_pitch * d_pitch + d_yaw_eff * d_yaw_eff).sqrt();
     ang / (dt_ms * 0.001)
 }
@@ -1378,8 +1501,9 @@ pub fn angular_speed_deg_s(prev: &InterpolatedFrame, curr: &InterpolatedFrame) -
 /// 目标碰撞体的世界包围尺寸（半宽 / 半高），用于 3D/2D 轮廓绘制。
 #[inline]
 pub fn collider_half_extent_cm(meta: &ReplayTargetMeta) -> (f32, f32) {
-    let r = meta.radius_cm.max(0.5);
-    let h = if meta.half_height_cm > 0.5 {
+    // Beyond the entire map extent a collider cannot be rendered meaningfully.
+    let r = if meta.radius_cm.is_finite() { meta.radius_cm.clamp(0.5, 100_000.0) } else { 0.5 };
+    let h = if meta.half_height_cm > 0.5 && meta.half_height_cm <= 100_000.0 {
         meta.half_height_cm
     } else {
         r
@@ -1409,7 +1533,11 @@ fn align_events_to_frames(
     frames: &[ResolvedFrame],
     events: &mut Vec<ReplayCombatEvent>,
 ) -> Vec<bool> {
-    if frames.len() < 4 || events.is_empty() {
+    // Sorting a reversed shot clock would make shot_time_ms wrongly trust
+    // the event ordinal. Keep malformed source order visible to that check.
+    if frames.len() < 4 || events.is_empty()
+        || events.windows(2).any(|w| w[0].t_offset_ms > w[1].t_offset_ms)
+    {
         return vec![false; events.len()];
     }
 
@@ -1422,6 +1550,9 @@ fn align_events_to_frames(
         yaw_prev: f32,
     }
 
+    if !events.iter().any(|e| e.event_kind == 2) {
+        return vec![false; events.len()];
+    }
     let mut candidates: Vec<RespawnCandidate> = Vec::new();
     for i in 1..frames.len() {
         let prev = &frames[i - 1];
@@ -1458,7 +1589,11 @@ fn align_events_to_frames(
         let ev_y = ev.yaw_centi_deg as f32 * 0.01;
 
         let mut best: Option<(f32, f32)> = None; // (cost, frame_t_ms)
-        for c in &candidates {
+        let lo = candidates.partition_point(|c| orig_t - c.frame_t_ms > 900.0);
+        for c in &candidates[lo..] {
+            if c.frame_t_ms - orig_t > 900.0 {
+                break;
+            }
             if c.uid != ev.target_uid {
                 continue;
             }
@@ -1585,10 +1720,10 @@ fn build_trace_2d_points(frames: &[ResolvedFrame]) -> Vec<TracePoint2D> {
 
 /// 在 2D 轨迹切片上按时间戳线性插值。
 fn sample_trace_2d_slice(pts: &[TracePoint2D], playhead_ms: f32) -> Option<TracePoint2D> {
-    if pts.is_empty() {
+    let max_t = pts.last()?.t_ms;
+    if !playhead_ms.is_finite() || !max_t.is_finite() || max_t < 0.0 {
         return None;
     }
-    let max_t = pts.last().map(|p| p.t_ms).unwrap_or(0.0);
     let clamped_t = playhead_ms.clamp(0.0, max_t);
     let idx = pts
         .partition_point(|p| p.t_ms <= clamped_t)
@@ -1596,17 +1731,19 @@ fn sample_trace_2d_slice(pts: &[TracePoint2D], playhead_ms: f32) -> Option<Trace
     let p0 = pts[idx];
     let p1 = pts.get(idx + 1).copied().unwrap_or(p0);
     let span = p1.t_ms - p0.t_ms;
+    if !span.is_finite() || span < 0.0 {
+        return None;
+    }
     let alpha = if span > 0.001 {
         ((clamped_t - p0.t_ms) / span).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    Some(TracePoint2D {
-        t_ms: clamped_t,
-        x: p0.x + (p1.x - p0.x) * alpha,
-        y: p0.y + (p1.y - p0.y) * alpha,
-        speed_deg_s: p0.speed_deg_s + (p1.speed_deg_s - p0.speed_deg_s) * alpha,
-    })
+    let x = p0.x + (p1.x - p0.x) * alpha;
+    let y = p0.y + (p1.y - p0.y) * alpha;
+    let speed_deg_s = p0.speed_deg_s + (p1.speed_deg_s - p0.speed_deg_s) * alpha;
+    (x.is_finite() && y.is_finite() && speed_deg_s.is_finite())
+        .then_some(TracePoint2D { t_ms: clamped_t, x, y, speed_deg_s })
 }
 
 /// 将对齐后的离散战斗事件映射到 2D 连续偏航/俯仰坐标空间。
@@ -1676,7 +1813,8 @@ fn analyze_trace_2d_kills(
         let end_idx = trace_2d
             .partition_point(|p| p.t_ms <= end_ms)
             .saturating_sub(1);
-        let raw_start_idx = trace_2d.partition_point(|p| p.t_ms < win_start_ms);
+        let raw_start_idx = trace_2d.partition_point(|p| p.t_ms < win_start_ms)
+            .min(trace_2d.len() - 1);
 
         if end_idx <= raw_start_idx
             || (end_idx - raw_start_idx + 1) < 4

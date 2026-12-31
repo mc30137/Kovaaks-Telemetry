@@ -20,7 +20,11 @@ pub(super) fn show(ui: &mut egui::Ui, lang: UiLang, seq: &ReplaySequence, playhe
             ));
             return;
         }
-        let max = v.max_mean.max(1.);
+        let max = if v.max_mean.is_finite() {
+            v.max_mean.max(1.)
+        } else {
+            1.
+        };
         ui.weak(format!(
             "{}  ·  0–{max:.0} °/s",
             tr(
@@ -29,10 +33,13 @@ pub(super) fn show(ui: &mut egui::Ui, lang: UiLang, seq: &ReplaySequence, playhe
                 "80 ms average · replay clock, not mouse speed"
             )
         ));
-        let (area, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.), 76.), Sense::hover());
+        let width = ui.available_width();
+        if !(1.0..=65_536.0).contains(&width) {
+            return;
+        }
+        let (area, resp) = ui.allocate_exact_size(Vec2::new(width, 76.), Sense::hover());
         let plot = area.shrink(3.);
-        if plot.width() < 1. || plot.height() < 1. {
+        if !super::valid_viewport(plot) {
             return;
         }
         let painter = ui.painter_at(area);
@@ -44,18 +51,33 @@ pub(super) fn show(ui: &mut egui::Ui, lang: UiLang, seq: &ReplaySequence, playhe
             )
         };
         let color = Color32::from_rgb(250, 140, 128);
-        for run in &v.segments {
-            let points = run
-                .iter()
-                .map(|p| xy(p.t_ms as f32, p.mean))
-                .collect::<Vec<_>>();
-            if points.len() == 1 {
-                painter.circle_filled(points[0], 1.5, color);
-            } else {
-                painter.add(egui::Shape::line(points, Stroke::new(1.6, color)));
+        let mut remaining = 32_768;
+        for run in v.segments.iter().take(32_768) {
+            let len = run.len().min(remaining);
+            remaining -= len;
+            // A missing sample is a break, never a line across a gap.
+            for span in run[..len].split(|p| !p.mean.is_finite() || p.t_ms > seq.duration_ms) {
+                match span {
+                    [] => {}
+                    [p] => {
+                        painter.circle_filled(xy(p.t_ms as f32, p.mean), 1.5, color);
+                    }
+                    _ => {
+                        let points = span.iter().map(|p| xy(p.t_ms as f32, p.mean)).collect();
+                        painter.add(egui::Shape::line(points, Stroke::new(1.6, color)));
+                    }
+                }
+            }
+            if remaining == 0 {
+                break;
             }
         }
-        for j in &v.jumps {
+        for j in v
+            .jumps
+            .iter()
+            .take(32_768)
+            .filter(|j| j.end_ms <= seq.duration_ms)
+        {
             let x = xy(j.end_ms as f32, max).x;
             painter.circle_filled(
                 Pos2::new(x, plot.top() + 3.),
@@ -63,7 +85,7 @@ pub(super) fn show(ui: &mut egui::Ui, lang: UiLang, seq: &ReplaySequence, playhe
                 ui.visuals().warn_fg_color,
             );
         }
-        let x = xy(playhead.clamp(0., seq.duration_ms as f32), 0.).x;
+        let x = xy(playhead.max(0.).min(seq.duration_ms as f32), 0.).x;
         painter.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
             Stroke::new(1., ui.visuals().weak_text_color()),
@@ -103,4 +125,43 @@ pub(super) fn show(ui: &mut egui::Ui, lang: UiLang, seq: &ReplaySequence, playhe
             resp.on_hover_text(msg);
         }
     });
+}
+
+#[test]
+fn w7_speed_plot_splits_invalid_runs_and_zero_duration_is_finite() {
+    use crate::types::{ReplayFrameTuple, SessionReplayData};
+    let mut seq = ReplaySequence::build(&SessionReplayData {
+        frames: vec![ReplayFrameTuple(8, 0, 0, 0, vec![], vec![]); 100],
+        duration_ms: 800,
+        ..Default::default()
+    });
+    let run = &mut seq.view_speed.segments[0];
+    run[5].mean = f32::NAN;
+    seq.view_speed.max_mean = f32::INFINITY;
+    for duration in [800, 0] {
+        seq.duration_ms = duration;
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, UiLang::En, &seq, f32::NAN));
+        });
+        let mut curves = 0;
+        for s in out.shapes {
+            match s.shape {
+                egui::Shape::Path(path) => {
+                    assert!(path.points.iter().all(|p| p.is_finite()));
+                    if path.stroke.color
+                        == egui::epaint::ColorMode::Solid(Color32::from_rgb(250, 140, 128))
+                    {
+                        curves += 1;
+                    }
+                }
+                egui::Shape::LineSegment { points, .. } => {
+                    assert!(points.iter().all(|p| p.is_finite()));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(curves, if duration == 0 { 0 } else { 2 });
+    }
 }
