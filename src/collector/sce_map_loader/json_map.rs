@@ -1,18 +1,77 @@
 //! KovaaK's Map Creator 场景的静态背景。仅处理已核对轴心和尺寸的对象，
 //! 不将出生点、不可见碰撞体或中空管道的整个内部画成实心障碍。
 use super::{finalize_brush, ReplayMapBox, MAX_MAP_BOXES};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{de::IgnoredAny, Deserialize};
 use std::collections::HashSet;
 
 #[derive(Deserialize)]
 struct Map {
     version: String,
-    objects: Vec<Value>,
+    objects: Vec<MapObject>,
+}
+
+// 按字段反序列化，重复或错类型的几何字段只使当前对象失效。
+// 未知元数据（含空键）不参与变换，也不保留整棵 Value 树。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MapObject {
+    Transform {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default = "default_name")]
+        name: String,
+        mesh: Option<String>,
+        location: String,
+        scale: String,
+        rotation: String,
+    },
+    Other(IgnoredAny),
+}
+
+fn default_name() -> String {
+    "Default".into()
+}
+
+// 在分配对象数组前限制嵌套和总结构量，包括 serde 会忽略的元数据。
+// 只扫描首个 JSON 值；字符串内的括号和转义引号不计入。语法仍由 serde_json 校验。
+fn within_json_budget(data: &str) -> bool {
+    const MAX_DEPTH: usize = 64;
+    const MAX_ITEMS: usize = 262_144;
+    let (mut depth, mut items) = (0usize, 0usize);
+    let mut quoted = false;
+    let mut bytes = data.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            _ if quoted => continue,
+            b'{' | b'[' => {
+                depth += 1;
+                items += 1;
+            }
+            b',' => items += 1,
+            b'}' | b']' => {
+                if depth <= 1 {
+                    return depth == 1;
+                }
+                depth -= 1;
+            }
+            _ => continue,
+        }
+        if depth > MAX_DEPTH || items > MAX_ITEMS {
+            return false;
+        }
+    }
+    false
 }
 
 pub(super) fn parse(text: &str, map_scale: f64) -> Vec<ReplayMapBox> {
     let data = text.trim_start();
+    if !within_json_budget(data) {
+        return Vec::new();
+    }
     // 只读取一个完整 JSON 对象，允许其后存在其他场景段。
     let mut stream = serde_json::Deserializer::from_str(data).into_iter::<Map>();
     let Some(Ok(map)) = stream.next() else {
@@ -20,7 +79,13 @@ pub(super) fn parse(text: &str, map_scale: f64) -> Vec<ReplayMapBox> {
     };
     let tail = data[stream.byte_offset()..].trim_start();
     // 部分工坊文件在 JSON 结束后用 NUL 分隔二进制尾段，不能截断尚未闭合的对象。
-    if (!tail.is_empty() && !tail.starts_with(['[', '\0']))
+    let next_section = tail
+        .lines()
+        .next()
+        .and_then(|s| s.trim_end().strip_prefix('['))
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|s| !s.trim().is_empty() && !s.contains(['[', ']']));
+    if (!tail.is_empty() && !tail.starts_with('\0') && !next_section)
         || !matches!(map.version.as_str(), "0.0.7" | "1.0.0")
     {
         return Vec::new();
@@ -34,8 +99,8 @@ pub(super) fn parse(text: &str, map_scale: f64) -> Vec<ReplayMapBox> {
         .collect()
 }
 
-fn vector(field: &Value) -> Option<[f64; 3]> {
-    let mut parts = field.as_str()?.split(',');
+fn vector(field: &str) -> Option<[f64; 3]> {
+    let mut parts = field.split(',');
     let mut result = [0.0; 3];
     for component in &mut result {
         *component = parts
@@ -60,11 +125,20 @@ fn rotation_rows([roll, pitch, yaw]: [f64; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
-fn object_bounds(obj: &Value, map_scale: f64) -> Option<ReplayMapBox> {
-    let kind = obj["type"].as_str()?;
-    let name = obj["name"].as_str().unwrap_or("Default");
-    let mesh = match (kind, name) {
-        ("brush", "Default" | "DefaultNoCollision") => obj["mesh"].as_str()?,
+fn object_bounds(obj: &MapObject, map_scale: f64) -> Option<ReplayMapBox> {
+    let MapObject::Transform {
+        kind,
+        name,
+        mesh,
+        location,
+        scale,
+        rotation,
+    } = obj
+    else {
+        return None;
+    };
+    let mesh = match (kind.as_str(), name.as_str()) {
+        ("brush", "Default" | "DefaultNoCollision") => mesh.as_deref()?,
         ("prop", "TimmyCrate") => "TimmyCrate",
         _ => return None,
     };
@@ -77,17 +151,24 @@ fn object_bounds(obj: &Value, map_scale: f64) -> Option<ReplayMapBox> {
         "TimmyCrate" if kind == "prop" => ([0.0, 0.0, 1.0], 200.0),
         _ => return None,
     };
-    let pos = vector(&obj["location"])?;
-    let half = vector(&obj["scale"])?.map(|v| v * base * 0.5);
-    if half.iter().any(|v| *v == 0.0 || !v.is_finite()) {
+    let pos = vector(location)?;
+    let angles = vector(rotation)?;
+    // 超过 2^53 时连相邻整数度都无法区分。零旋转仍是合法的单位变换。
+    if angles.iter().any(|v| v.abs() >= (1u64 << 53) as f64) {
+        return None;
+    }
+    // 负缩放表示镜像，保留轴心的符号；支撑半径取绝对值。零或下溢轴不能构成实体。
+    let scale = vector(scale)?;
+    if scale.iter().any(|v| !v.is_normal()) {
+        return None;
+    }
+    let half = scale.map(|v| v * base * 0.5);
+    if half.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut min = [0.0; 3];
     let mut max = [0.0; 3];
-    for (axis, row) in rotation_rows(vector(&obj["rotation"])?)
-        .into_iter()
-        .enumerate()
-    {
+    for (axis, row) in rotation_rows(angles).into_iter().enumerate() {
         let [x, y, z] = std::array::from_fn(|i| row[i] * half[i]);
         let center = pos[axis] + x * pivot[0] + y * pivot[1] + z * pivot[2];
         // 将局部半轴投影到世界轴。圆面取椭圆支撑半径，斜面按外接盒近似。
@@ -99,14 +180,18 @@ fn object_bounds(obj: &Value, map_scale: f64) -> Option<ReplayMapBox> {
         min[axis] = (center - radius) * map_scale;
         max[axis] = (center + radius) * map_scale;
     }
-    let b = finalize_brush(&[min, max])?;
+    let b = finalize_brush(min, max)?;
     (0..3).all(|i| b.min_cm[i] < b.max_cm[i]).then_some(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    fn object_bounds(obj: &Value, map_scale: f64) -> Option<ReplayMapBox> {
+        super::object_bounds(&serde_json::from_value(obj.clone()).ok()?, map_scale)
+    }
 
     fn cube(rotation: &str) -> Value {
         json!({"type":"brush","mesh":"Cube","location":"10,20,30","rotation":rotation,"scale":"1, 2, 3"})

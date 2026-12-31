@@ -18,6 +18,7 @@
 mod json_map;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -26,6 +27,9 @@ use crate::types::ReplayMapBox;
 
 /// 单个场景最多保留的 brush 数（防止极端地图把回放侧车/渲染拖垮）
 const MAX_MAP_BOXES: usize = 1024;
+// 限制单次读取（包括并发增长的文件）、内存解析及跨场景缓存。
+const MAX_SCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
 
 /// 认为“薄板”的厚度上限（cm）：<= 32cm 的 Z 厚度按地板/天花板处理
 const SLAB_THICKNESS_CM: f32 = 32.0;
@@ -98,11 +102,14 @@ fn cache() -> &'static Mutex<HashMap<String, ScenarioMapLoad>> {
 /// - `boxes` 为空时 `status` 必须被调用方消费（`UnsupportedFormat` / `Empty` / `NotFound`），
 ///   不得静默当成「没有几何」。
 pub fn load_scenario_map(game_dir: Option<&Path>, scenario_name: &str) -> ScenarioMapLoad {
-    let scenario = scenario_name.trim();
-    if scenario.is_empty() {
+    if !is_valid_scenario_name(scenario_name) {
         return ScenarioMapLoad::not_found();
     }
-    let game_dir = match game_dir.map(Path::to_path_buf).or_else(detect_kovaaks_game_dir) {
+    let scenario = scenario_name.trim_start();
+    let game_dir = match game_dir
+        .map(Path::to_path_buf)
+        .or_else(detect_kovaaks_game_dir)
+    {
         Some(p) => p,
         None => return ScenarioMapLoad::not_found(),
     };
@@ -123,6 +130,9 @@ pub fn load_scenario_map(game_dir: Option<&Path>, scenario_name: &str) -> Scenar
     };
 
     if let Ok(mut guard) = cache().lock() {
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(key, load.clone());
     }
     load
@@ -132,10 +142,7 @@ pub fn load_scenario_map(game_dir: Option<&Path>, scenario_name: &str) -> Scenar
 ///
 /// [`load_scenario_map`] 的薄包装，仅保留几何；需要区分降级原因时必须改用 [`load_scenario_map`]
 /// 或 [`probe_scenario_map_status`]。
-pub fn load_scenario_map_boxes(
-    game_dir: Option<&Path>,
-    scenario_name: &str,
-) -> Vec<ReplayMapBox> {
+pub fn load_scenario_map_boxes(game_dir: Option<&Path>, scenario_name: &str) -> Vec<ReplayMapBox> {
     load_scenario_map(game_dir, scenario_name).boxes
 }
 
@@ -155,7 +162,17 @@ pub fn probe_scenario_map_status(
 /// 创意工坊存在带 8 字节二进制头的 `.sce`（如 `uv VBR Micro 2ts.sce`），
 /// `std::fs::read_to_string` 会直接失败并被上层吞成空几何，因此这里必须容忍非 UTF-8 字节。
 fn read_sce_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_SCE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_SCE_BYTES {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -168,6 +185,13 @@ pub fn parse_sce_map_boxes(text: &str) -> Vec<ReplayMapBox> {
 }
 
 fn parse_scenario_map(text: &str) -> ScenarioMapLoad {
+    if text.len() > MAX_SCE_BYTES {
+        return ScenarioMapLoad {
+            boxes: Vec::new(),
+            status: ScenarioMapStatus::UnsupportedFormat,
+        };
+    }
+    let text = text.trim_start_matches('\u{feff}');
     let scale = parse_map_scale(text);
     let format = classify_map_data(text);
     let boxes = match format {
@@ -189,67 +213,67 @@ fn parse_legacy_boxes(text: &str, scale: f64) -> Vec<ReplayMapBox> {
     let mut in_map_data = false;
     let mut in_brush = false;
     let mut in_vertices = false;
-    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut min = [f64::MAX; 3];
+    let mut max = [f64::MIN; 3];
     let mut boxes: Vec<ReplayMapBox> = Vec::new();
     let mut seen: HashSet<([i32; 3], [i32; 3])> = HashSet::new();
 
-    for raw in text.lines() {
-        let line = raw.trim();
+    // EOF 可省略最后的 faces。只累积两个极值点，超长顶点列表不再占用额外内存。
+    for raw in text.lines().chain(std::iter::once("faces")) {
+        let line = raw.trim().trim_start_matches('\u{feff}').trim_start();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') {
-            if line.eq_ignore_ascii_case("[Map Data]") {
-                in_map_data = true;
-                continue;
-            }
             if in_map_data {
-                break; // 离开 Map Data 段，后续段落与几何无关
+                break;
             }
+            in_map_data = line.eq_ignore_ascii_case("[Map Data]");
             continue;
         }
-        if !in_map_data || boxes.len() >= MAX_MAP_BOXES {
+        if !in_map_data {
             continue;
         }
 
         if line.eq_ignore_ascii_case("brush") {
             in_brush = true;
             in_vertices = false;
-            verts.clear();
+            min = [f64::MAX; 3];
+            max = [f64::MIN; 3];
             continue;
         }
         if !in_brush {
             continue;
         }
         if line.eq_ignore_ascii_case("vertices") {
+            if in_vertices {
+                in_brush = false;
+            }
             in_vertices = true;
             continue;
         }
         if line.eq_ignore_ascii_case("faces") {
-            in_vertices = false;
-            if let Some(b) = finalize_brush(&verts) {
+            if let Some(b) = finalize_brush(min, max) {
                 let key = (b.min_cm, b.max_cm);
                 if seen.insert(key) {
                     boxes.push(b);
+                    if boxes.len() == MAX_MAP_BOXES {
+                        break;
+                    }
                 }
             }
-            verts.clear();
             in_brush = false;
             continue;
         }
         if in_vertices {
-            if let Some(v) = parse_vec3(line, scale) {
-                verts.push(v);
-            }
-        }
-    }
-
-    // 文件在最后一个 brush 的 vertices 后直接结束（少见但允许）
-    if in_map_data && in_brush {
-        if let Some(b) = finalize_brush(&verts) {
-            let key = (b.min_cm, b.max_cm);
-            if seen.insert(key) {
-                boxes.push(b);
+            // 必须先拒绝坏顶点，否则 min/max 会吞掉 NaN，产生残缺盒子。
+            let Some(v) = parse_vec3(line, scale).filter(valid_point) else {
+                in_brush = false;
+                continue;
+            };
+            for axis in 0..3 {
+                min[axis] = min[axis].min(v[axis]);
+                max[axis] = max[axis].max(v[axis]);
             }
         }
     }
@@ -287,7 +311,10 @@ fn classify_map_data(mut text: &str) -> MapDataFormat<'_> {
     while let Some((header, rest)) = text.split_once('\n') {
         text = rest;
         if header.trim().eq_ignore_ascii_case("[Map Data]") {
-            let body = rest.trim_start();
+            let body = rest
+                .trim_start()
+                .trim_start_matches('\u{feff}')
+                .trim_start();
             return match body.as_bytes().first() {
                 Some(b'{') => MapDataFormat::JsonObjects(body),
                 Some(b'[') | None => MapDataFormat::Missing,
@@ -300,9 +327,7 @@ fn classify_map_data(mut text: &str) -> MapDataFormat<'_> {
 
 /// 解析一行顶点并换算到世界厘米；`scale` 为 `MapScale`。
 ///
-/// **只做语法校验**：越界 / 非有限（`MapScale` 乘法溢出到 `±Inf` 或 `NaN`）判定全部留到
-/// brush 级别（见 [`finalize_brush`]），由调用方整块丢弃该 brush——逐顶点丢弃会把
-/// 「一半溢出 / 超界」的 brush 拼成 0 厚度残缺薄片（QA-BUG-006 返工项）。
+/// 任一语法错误或缩放越界都由调用方整块丢弃（QA-BUG-006）。
 fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     let mut parts = line.split_whitespace();
     let x = parts.next()?.parse::<f64>().ok()?;
@@ -314,33 +339,20 @@ fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     Some([x * scale, y * scale, z * scale])
 }
 
-fn finalize_brush(verts: &[[f64; 3]]) -> Option<ReplayMapBox> {
-    if verts.len() < 2 {
-        return None;
-    }
+fn valid_point(v: &[f64; 3]) -> bool {
+    v.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD_CM)
+}
+
+fn finalize_brush(min: [f64; 3], max: [f64; 3]) -> Option<ReplayMapBox> {
     // **整块 brush 丢弃**：任一缩放后顶点非有限（乘法溢出到 ±Inf / NaN）或超出 ±MAX_COORD_CM
     // 即放弃整块，严禁用残缺顶点拼 AABB —— 实测 `Pokeball Frenzy Auto Small`（MapScale=4.0）的天空盒柱体
     // 与 `Cata Reflex Easy`（MapScale=10.0）的 12 块 brush 会因此被压成 0 厚度薄片并误判为天花板。
-    if verts
-        .iter()
-        .any(|v| v.iter().any(|c| !c.is_finite() || c.abs() > MAX_COORD_CM))
-    {
+    if !valid_point(&min) || !valid_point(&max) {
         return None;
-    }
-    let mut min = [f64::MAX; 3];
-    let mut max = [f64::MIN; 3];
-    for v in verts {
-        for axis in 0..3 {
-            min[axis] = min[axis].min(v[axis]);
-            max[axis] = max[axis].max(v[axis]);
-        }
     }
     let span = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
     // 退化面片（纯装饰线/单面）对房间包围盒没有贡献
     if span[0] < 1.0 && span[1] < 1.0 && span[2] < 1.0 {
-        return None;
-    }
-    if span[0] > MAX_COORD_CM * 2.0 || span[1] > MAX_COORD_CM * 2.0 || span[2] > MAX_COORD_CM * 2.0 {
         return None;
     }
     let surface_kind = classify_surface(span, min[2], max[2]);
@@ -368,6 +380,37 @@ fn classify_surface(span: [f64; 3], min_z: f64, _max_z: f64) -> u8 {
         return 0;
     }
     3
+}
+
+/// 场景名只能是单个文件名主干。先校验原文，再做宽松匹配，避免路径或设备名命中普通场景。
+pub fn is_valid_scenario_name(name: &str) -> bool {
+    if name.encode_utf16().take(256).count() > 255
+        || name.ends_with('.')
+        || name.ends_with(char::is_whitespace)
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+        || !name.chars().any(char::is_alphanumeric)
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 fn find_sce_file(game_dir: &Path, scenario_name: &str) -> Option<PathBuf> {
@@ -421,15 +464,22 @@ fn find_workshop_root(game_dir: &Path) -> Option<PathBuf> {
 fn scan_dir_for_sce(dir: &Path, target: &str, depth: usize, max_depth: usize) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_file() {
-            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("sce")) {
+        if kind.is_file() {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sce"))
+            {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                if normalize_name(stem) == target {
+                if normalize_name(stem) == target && is_valid_scenario_name(stem) {
                     return Some(path);
                 }
             }
-        } else if depth < max_depth && path.is_dir() {
+        } else if depth < max_depth && kind.is_dir() {
             if let Some(hit) = scan_dir_for_sce(&path, target, depth + 1, max_depth) {
                 return Some(hit);
             }
@@ -440,8 +490,8 @@ fn scan_dir_for_sce(dir: &Path, target: &str, depth: usize, max_depth: usize) ->
 
 fn normalize_name(raw: &str) -> String {
     raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 

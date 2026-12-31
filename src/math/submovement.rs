@@ -25,6 +25,8 @@ impl LandingType {
 /// 单次拉枪的 Meyer 亚运动分割与动力学特征
 #[derive(Debug, Clone)]
 pub struct SubmovementResult {
+    /// 输入越界、缺测或数值不可表示时为 false，此时全部数值仅为占位，不参与汇总。
+    pub valid: bool,
     /// 启动时同一目标的水平／垂直角距，用于视野分区。
     pub onset_offset_deg: Option<[f32; 2]>,
     pub ballistic_angle_bias_deg: Option<f32>,
@@ -55,8 +57,37 @@ pub struct SubmovementResult {
 }
 
 impl SubmovementResult {
+    fn unavailable(index: usize) -> Self {
+        Self {
+            valid: false,
+            onset_offset_deg: None,
+            ballistic_angle_bias_deg: None,
+            is_east_horizontal: None,
+            segment_start_idx: index,
+            move_onset_idx: index,
+            peak_vel_idx: index,
+            primary_end_idx: index,
+            settle_idx: index,
+            shot_idx: index,
+            flick_angle_deg: 0.,
+            peak_angular_velocity_deg_s: 0.,
+            direction_sector: String::new(),
+            ttfm_ms: 0.,
+            primary_flick_ms: 0.,
+            micro_corr_ms: 0.,
+            trigger_delay_ms: 0.,
+            landing_type: LandingType::Undershoot,
+            landing_ratio: 0.,
+            overshoot_magnitude_deg: 0.,
+            undershoot_magnitude_deg: 0.,
+            has_path: false,
+            path_eff: 0.,
+        }
+    }
+
     pub(crate) fn is_finite(&self) -> bool {
-        self.flick_angle_deg.is_finite()
+        self.valid
+            && self.flick_angle_deg.is_finite()
             && self.peak_angular_velocity_deg_s.is_finite()
             && self.ttfm_ms.is_finite()
             && self.primary_flick_ms.is_finite()
@@ -66,7 +97,9 @@ impl SubmovementResult {
             && self.overshoot_magnitude_deg.is_finite()
             && self.undershoot_magnitude_deg.is_finite()
             && self.path_eff.is_finite()
-            && self.onset_offset_deg.is_none_or(|[x, y]| x.is_finite() && y.is_finite())
+            && self
+                .onset_offset_deg
+                .is_none_or(|[x, y]| x.is_finite() && y.is_finite())
             && self.ballistic_angle_bias_deg.is_none_or(f32::is_finite)
     }
 }
@@ -79,6 +112,9 @@ impl SubmovementResult {
 ///    ω(t) < max(0.08 * ω_peak, 15.0 deg/s) 或 速度方向与主拉枪方向点积 < 0 的时刻；
 /// 4. 计算落点比例 η_land，并分类 ON_TARGET / OVERSHOOT / UNDERSHOOT；
 /// 5. 计算微调阶段与扳机确认延迟以及路径效率。
+///
+/// 无可用射击样本时返回 valid=false、空方向和零度量。所有索引收拢到可用范围内，
+/// 空序列以 0 占位。合法的静止样本仍为 valid=true、has_path=false。
 pub fn analyze_submovement(
     frames: &[WorldFrameSnapshot],
     kin: &KinematicsSeries,
@@ -88,9 +124,9 @@ pub fn analyze_submovement(
     target_radius_cm: f32,
     _target_dist_cm: f32, // 保留旧接口，距离由落点时刻的实际投影决定
 ) -> SubmovementResult {
-    let target = active_bots(&frames[shot_idx])
-        .iter()
-        .find(|b| b.pos == target_pos)
+    let target = frames
+        .get(shot_idx)
+        .and_then(|frame| active_bots(frame).iter().find(|b| b.pos == target_pos))
         .copied()
         .unwrap_or(BotSnapshot {
             pos: target_pos,
@@ -107,6 +143,41 @@ pub(crate) fn analyze_target_submovement(
     (segment_start_idx, shot_idx): (usize, usize),
     target: BotSnapshot,
 ) -> SubmovementResult {
+    let available = frames
+        .len()
+        .min(kin.timestamps_ms.len())
+        .min(kin.pitch_deg.len())
+        .min(kin.unwrapped_yaw_deg.len())
+        .min(kin.angular_speed_deg_s.len())
+        .min(kin.yaw_eff_vel_deg_s.len())
+        .min(kin.pitch_vel_deg_s.len());
+    let fallback = || SubmovementResult::unavailable(shot_idx.min(available.saturating_sub(1)));
+    let valid_sample = |i: usize| {
+        frames[i].timestamp_ms.is_finite()
+            && frames[i].cam_pos.iter().all(|v| v.is_finite())
+            && kin.timestamps_ms[i].is_finite()
+            && kin.angular_speed_deg_s[i] >= 0.
+            && [
+                kin.pitch_deg[i],
+                kin.unwrapped_yaw_deg[i],
+                kin.angular_speed_deg_s[i],
+                kin.yaw_eff_vel_deg_s[i],
+                kin.pitch_vel_deg_s[i],
+            ]
+            .iter()
+            .all(|&v| (v as f32).is_finite())
+    };
+    let nominal_ms = kin.dt_sec * 1000.;
+    if shot_idx >= available
+        || segment_start_idx > shot_idx
+        || !nominal_ms.is_finite()
+        || nominal_ms <= 0.
+        || !valid_sample(shot_idx)
+        || project_aim_onto_bot(frames[shot_idx].cam_pos, frames[shot_idx].cam_rot, &target)
+            .is_none()
+    {
+        return fallback();
+    }
     let actor_id = target.actor_id;
     // 从已回溯的开火靶面倒序收集同一目标。不得跨缺靶、采样断档或重生向前猜位置。
     // 仅旧接口提供的无 ID 静态几何可复用，不把射击时的位置填进历史帧。
@@ -118,10 +189,11 @@ pub(crate) fn analyze_target_submovement(
     let mut current = &target;
     for i in (segment_start_idx..shot_idx).rev() {
         let frame = &frames[i];
-        if frames[shot_idx].timestamp_ms - frame.timestamp_ms > 2000.0
-            || !kin.timestamps_ms[i].is_finite()
-            || !frame.cam_pos.iter().all(|v| v.is_finite())
-            || continuous_interval_ms(frame, &frames[i + 1], kin.dt_sec * 1000.).is_none()
+        if !valid_sample(i)
+            || frames[shot_idx].timestamp_ms - frame.timestamp_ms > 2000.0
+            || kin.timestamps_ms[i] >= kin.timestamps_ms[i + 1]
+            || kin.timestamps_ms[shot_idx] - kin.timestamps_ms[i] > 2000.
+            || continuous_interval_ms(frame, &frames[i + 1], nominal_ms).is_none()
         {
             break;
         }
@@ -198,6 +270,9 @@ pub(crate) fn analyze_target_submovement(
         let f = &frames[i];
         project_aim_onto_bot(f.cam_pos, f.cam_rot, target_at(i)).map(|p| p.r_norm)
     };
+    let Some(landing_radius) = projected_radius(primary_end_idx) else {
+        return fallback();
+    };
     let (target_pitch, target_yaw) = target_pitch_yaw_deg(
         frames[primary_end_idx].cam_pos,
         target_at(primary_end_idx).pos,
@@ -218,16 +293,15 @@ pub(crate) fn analyze_target_submovement(
         1.0
     };
 
-    let (landing_type, overshoot_mag, undershoot_mag) =
-        if projected_radius(primary_end_idx).is_some_and(|r| r <= 1.) {
-            (LandingType::OnTarget, 0.0_f64, 0.0_f64)
-        } else if landing_ratio > 1.0 {
-            let mag = (landing_ratio - 1.0) * flick_angle_deg;
-            (LandingType::Overshoot, mag, 0.0_f64)
-        } else {
-            let mag = (1.0 - landing_ratio) * flick_angle_deg;
-            (LandingType::Undershoot, 0.0_f64, mag)
-        };
+    let (landing_type, overshoot_mag, undershoot_mag) = if landing_radius <= 1. {
+        (LandingType::OnTarget, 0.0_f64, 0.0_f64)
+    } else if landing_ratio > 1.0 {
+        let mag = (landing_ratio - 1.0) * flick_angle_deg;
+        (LandingType::Overshoot, mag, 0.0_f64)
+    } else {
+        let mag = (1.0 - landing_ratio) * flick_angle_deg;
+        (LandingType::Undershoot, 0.0_f64, mag)
+    };
 
     // 5. 微调结束 / 稳定确认点 t_settle（用于拆分 micro_corr_ms 与 trigger_delay_ms）
     //    从 primary_end_idx 到 shot_idx，寻找最后一个速度 >= 15 deg/s 或首次稳定进入目标半径的时刻
@@ -289,7 +363,13 @@ pub(crate) fn analyze_target_submovement(
     let onset = &frames[move_onset_idx];
     let onset_offset_deg = active_bots(onset)
         .iter()
-        .find(|b| b.actor_id == actor_id && b.health > 0.0)
+        .find(|b| {
+            b.actor_id == actor_id
+                && b.health.is_finite()
+                && b.health > 0.0
+                && b.pos.iter().all(|v| v.is_finite())
+                && b.pos != onset.cam_pos
+        })
         .map(|b| {
             let (pitch, yaw) = target_pitch_yaw_deg(onset.cam_pos, b.pos);
             let cos_ref = ((start_pitch + pitch) * 0.5).to_radians().cos();
@@ -313,7 +393,8 @@ pub(crate) fn analyze_target_submovement(
             .then_some((bias as f32, x > 0.0))
     });
 
-    SubmovementResult {
+    let result = SubmovementResult {
+        valid: true,
         onset_offset_deg,
         ballistic_angle_bias_deg: bias.map(|b| b.0),
         is_east_horizontal: bias.map(|b| b.1),
@@ -336,6 +417,12 @@ pub(crate) fn analyze_target_submovement(
         undershoot_magnitude_deg: undershoot_mag as f32,
         has_path,
         path_eff,
+    };
+    // 有限的 f64 差值在转为逐发 f32 度量时仍可能溢出。
+    if result.is_finite() {
+        result
+    } else {
+        fallback()
     }
 }
 

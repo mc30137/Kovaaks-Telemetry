@@ -38,14 +38,20 @@ pub fn vec3_norm(v: [f64; 3]) -> f64 {
     vec3_dot(v, v).sqrt()
 }
 
+/// 零向量或非法输入回退到 +X。仅在平方和上溢或接近下溢时先按最大分量缩放。
 #[inline]
 pub fn vec3_normalize(v: [f64; 3]) -> [f64; 3] {
     let n = vec3_norm(v);
-    if n <= 1e-12 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [v[0] / n, v[1] / n, v[2] / n]
+    if n.is_finite() && n > 1e-12 {
+        return [v[0] / n, v[1] / n, v[2] / n];
     }
+    let scale = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if scale == 0.0 || !v.iter().all(|x| x.is_finite()) {
+        return [1., 0., 0.];
+    }
+    let scaled = v.map(|x| x / scale);
+    let norm = vec3_norm(scaled);
+    scaled.map(|x| x / norm)
 }
 
 #[inline]
@@ -53,7 +59,8 @@ pub fn to_f64_3(v: [f32; 3]) -> [f64; 3] {
     [v[0] as f64, v[1] as f64, v[2] as f64]
 }
 
-/// 将角度归一化至 (-180.0, 180.0]
+/// 有限角度用一次取余归一化至 (-180.0, 180.0]。非有限值返回 NaN，
+/// 让运动学解缠绕在缺测后重新起算，不能把缺测当作零位移。
 #[inline]
 pub fn wrap_angle_deg(mut deg: f64) -> f64 {
     deg %= 360.0;
@@ -67,21 +74,25 @@ pub fn wrap_angle_deg(mut deg: f64) -> f64 {
 
 /// UE4 左手系视线单位向量：
 /// cam_rot = [Pitch, Yaw, Roll]（度），Pitch向上为正，Yaw顺时针向右为正。
-/// u_aim = [cos(pitch)*cos(yaw), cos(pitch)*sin(yaw), sin(pitch)]
+/// u_aim = [cos(pitch)*cos(yaw), cos(pitch)*sin(yaw), sin(pitch)]。
+/// 非法朝向回退到 +X；测量入口会先排除这类样本。
 #[inline]
 pub fn aim_unit_vector(cam_rot: [f32; 3]) -> [f64; 3] {
+    if !cam_rot[0].is_finite() || !cam_rot[1].is_finite() {
+        return [1., 0., 0.];
+    }
     let pitch = (cam_rot[0] as f64).to_radians();
     let yaw = (cam_rot[1] as f64).to_radians();
     let cp = pitch.cos();
     [cp * yaw.cos(), cp * yaw.sin(), pitch.sin()]
 }
 
-/// 计算相机到目标的世界角 (pitch_deg, yaw_deg)
+/// 计算相机到目标的世界角 (pitch_deg, yaw_deg)，方向未定义时返回零角。
 #[inline]
 pub fn target_pitch_yaw_deg(cam_pos: [f32; 3], target_pos: [f32; 3]) -> (f64, f64) {
     let diff = vec3_sub(to_f64_3(target_pos), to_f64_3(cam_pos));
     let dist = vec3_norm(diff);
-    if dist <= 1e-9 {
+    if !dist.is_finite() || dist <= 1e-9 {
         return (0.0, 0.0);
     }
     let pitch = (diff[2] / dist).clamp(-1.0, 1.0).asin().to_degrees();
@@ -152,7 +163,10 @@ pub struct TargetProjection {
 
 impl TargetProjection {
     pub(crate) fn is_finite(&self) -> bool {
-        self.target_pos.iter().chain(&self.target_vel).all(|v| v.is_finite())
+        self.target_pos
+            .iter()
+            .chain(&self.target_vel)
+            .all(|v| v.is_finite())
             && self.target_dist_cm.is_finite()
             && self.target_radius_cm.is_finite()
             && self.target_half_height_cm.is_finite()
@@ -184,6 +198,8 @@ impl TargetProjection {
 /// - `SPHERE`：欧氏范数 `sqrt(u² + v²)`（兼容椭球截面）；
 /// - `BOX`：`L∞` 切比雪夫范数 `max(|u|, |v|)`，方块四角命中不再误判为脱靶；
 /// - `CAPSULE`：中间圆柱段 + 上下半球帽的分段包络范数。
+///
+/// 非法尺寸、缺测偏移或无法表示的半径一律返回 f64::MAX，不能当成命中。
 #[inline]
 pub fn compute_shape_normalized_radius(
     u_norm: f64,
@@ -192,6 +208,23 @@ pub fn compute_shape_normalized_radius(
     half_height_cm: f64,
     collider_kind: u8,
 ) -> f64 {
+    if !u_norm.is_finite()
+        || !v_norm.is_finite()
+        || !radius_cm.is_finite()
+        || radius_cm <= 0.
+        || !half_height_cm.is_finite()
+        || half_height_cm <= 0.
+    {
+        return f64::MAX;
+    }
+    let length = |x: f64, y: f64| {
+        let squared = x * x + y * y;
+        if squared.is_finite() {
+            squared.sqrt()
+        } else {
+            x.hypot(y).min(f64::MAX)
+        }
+    };
     let au = u_norm.abs();
     let av = v_norm.abs();
     match collider_kind {
@@ -200,20 +233,20 @@ pub fn compute_shape_normalized_radius(
             let r = radius_cm.max(1e-3);
             let h = half_height_cm.max(r);
             if (h - r).abs() <= 1e-3 {
-                return (au * au + av * av).sqrt();
+                return length(au, av);
             }
             // beta = 半球帽占总半高的比例；alpha = 圆柱直立段占总半高的比例。
             let beta = (r / h).clamp(0.05, 1.0);
             let alpha = 1.0 - beta;
             if au <= 1.0 {
                 let cap_limit = alpha + beta * (1.0 - au * au).max(0.0).sqrt();
-                au.max(av / cap_limit.max(1e-6))
+                au.max(av / cap_limit.max(1e-6)).min(f64::MAX)
             } else {
                 let dv_cap = (av - alpha).max(0.0) / beta;
-                (au * au + dv_cap * dv_cap).sqrt()
+                length(au, dv_cap)
             }
         }
-        _ => (au * au + av * av).sqrt(),
+        _ => length(au, av),
     }
 }
 
@@ -223,7 +256,23 @@ pub fn project_aim_onto_bot(
     cam_rot: [f32; 3],
     bot: &BotSnapshot,
 ) -> Option<TargetProjection> {
-    if !bot.half_height.is_finite() {
+    project_with_angle(cam_pos, cam_rot, bot).map(|(p, _)| p)
+}
+
+// 锁靶也必须能完成投影。保留 f64 夹角，避免排序时因 f32 舍入改变近邻选择。
+fn project_with_angle(
+    cam_pos: [f32; 3],
+    cam_rot: [f32; 3],
+    bot: &BotSnapshot,
+) -> Option<(TargetProjection, f64)> {
+    // 旧快照中 half_height=0 表示未提供半高，仍按半径回退。
+    if !bot.radius.is_finite()
+        || bot.radius <= 0.
+        || !bot.half_height.is_finite()
+        || bot.half_height < 0.
+        || !cam_rot[0].is_finite()
+        || !cam_rot[1].is_finite()
+    {
         return None;
     }
     let plane = ViewAlignedPlane::build(cam_pos, bot.pos)?;
@@ -296,7 +345,7 @@ pub fn project_aim_onto_bot(
         angle_to_center_deg: angle_deg as f32,
     };
     // f64 几何量缩窄到 f32 后也可能溢出，缺测不能当作有效靶面。
-    projection.is_finite().then_some(projection)
+    projection.is_finite().then_some((projection, angle_deg))
 }
 
 /// 提取帧中有效的活动 Bot 切片
@@ -312,12 +361,21 @@ pub(crate) fn respawn_jump(prev: &BotSnapshot, curr: &BotSnapshot) -> bool {
     distance.is_finite() && distance > 50.0
 }
 
+// 跨帧证据必须来自同一段严格递增的时间轴。仅比较窗口两端会漏掉段内回拨。
+fn follows(previous: &WorldFrameSnapshot, current: &WorldFrameSnapshot) -> bool {
+    let dt = current.timestamp_ms - previous.timestamp_ms;
+    !current.capture_gap && dt.is_finite() && dt > 0.
+}
+
 /// 防击杀消失与同帧瞬移回溯：
 /// 若帧 k 中目标列表相比 k-1 帧有目标消失，或某相同 actor_id 目标位置跳变 > 50.0 cm，
 /// 统一使用 k-1 帧的 bots 列表进行投影。
 pub fn select_bots_with_backtrack(frames: &[WorldFrameSnapshot], k: usize) -> &[BotSnapshot] {
-    let curr = active_bots(&frames[k]);
-    if k == 0 || frames[k].capture_gap {
+    let Some(frame) = frames.get(k) else {
+        return &[];
+    };
+    let curr = active_bots(frame);
+    if k == 0 || !follows(&frames[k - 1], frame) {
         return curr;
     }
     let prev = active_bots(&frames[k - 1]);
@@ -350,17 +408,29 @@ pub fn select_bots_with_backtrack(frames: &[WorldFrameSnapshot], k: usize) -> &[
     }
 }
 
-/// 计算单帧中视线与目标中心的夹角（度）
+/// 计算单帧中视线与目标中心的夹角（度）。无效方向按最大夹角处理，避免误判为靶心。
 #[inline]
 pub fn sightline_angle_deg(cam_pos: [f32; 3], cam_rot: [f32; 3], target_pos: [f32; 3]) -> f64 {
-    let u_aim = aim_unit_vector(cam_rot);
+    checked_sightline_angle(cam_pos, cam_rot, target_pos).unwrap_or(180.)
+}
+
+fn checked_sightline_angle(
+    cam_pos: [f32; 3],
+    cam_rot: [f32; 3],
+    target_pos: [f32; 3],
+) -> Option<f64> {
     let to_target = vec3_sub(to_f64_3(target_pos), to_f64_3(cam_pos));
     let d = vec3_norm(to_target);
-    if d <= 1e-9 {
-        return 0.0;
+    if !d.is_finite() || d <= 1e-6 || !cam_rot[0].is_finite() || !cam_rot[1].is_finite() {
+        return None;
     }
     let n = vec3_scale(to_target, 1.0 / d);
-    vec3_dot(u_aim, n).clamp(-1.0, 1.0).acos().to_degrees()
+    Some(
+        vec3_dot(aim_unit_vector(cam_rot), n)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees(),
+    )
 }
 
 /// 意图目标 B* 锁定：
@@ -371,77 +441,115 @@ pub fn lock_intended_target(
     k: usize,
     candidates: &[BotSnapshot],
 ) -> Option<BotSnapshot> {
-    if candidates.is_empty() {
+    lock_shot_target(frames, k, candidates, false).map(|target| candidates[target.index])
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedTarget {
+    index: usize,
+    projection: TargetProjection,
+    angle: f64,
+}
+
+/// 每个候选只投影一次。官方命中优先选射线覆盖的目标，重叠时优先唯一受伤或消失者。
+/// 未命中或异步采样未见相交时，仍按夹角和逼近量锁靶。
+fn lock_shot_target(
+    frames: &[WorldFrameSnapshot],
+    k: usize,
+    candidates: &[BotSnapshot],
+    hit: bool,
+) -> Option<ProjectedTarget> {
+    let frame = frames.get(k)?;
+    if !frame.timestamp_ms.is_finite() {
         return None;
     }
-    let frame = &frames[k];
 
-    let mut angles: Vec<(usize, f64)> = candidates
+    let mut targets: Vec<_> = candidates
         .iter()
         .enumerate()
-        .filter_map(|(i, b)| {
-            let ang = sightline_angle_deg(frame.cam_pos, frame.cam_rot, b.pos);
-            ang.is_finite().then_some((i, ang))
+        .filter_map(|(index, b)| {
+            let (projection, angle) = project_with_angle(frame.cam_pos, frame.cam_rot, b)?;
+            Some(ProjectedTarget {
+                index,
+                projection,
+                angle,
+            })
         })
         .collect();
-    if angles.is_empty() {
-        return None;
+    if hit && targets.iter().any(|t| t.projection.r_norm <= 1.) {
+        targets.retain(|t| t.projection.r_norm <= 1.);
+        if targets.len() > 1 && k > 0 && follows(&frames[k - 1], frame) {
+            let previous = active_bots(&frames[k - 1]);
+            let current = active_bots(frame);
+            let mut damaged = targets.iter().filter(|target| {
+                let id = target.projection.actor_id;
+                let before = previous.iter().find(|b| b.actor_id == id);
+                let after = current.iter().find(|b| b.actor_id == id);
+                before.is_some_and(|old| {
+                    after.is_none_or(|new| {
+                        old.health.is_finite() && new.health.is_finite() && new.health < old.health
+                    })
+                })
+            });
+            if let Some(only) = damaged.next() {
+                if damaged.next().is_none() {
+                    return Some(*only);
+                }
+            }
+        }
     }
-    angles.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let min_angle = angles[0].1;
+    let nearest = *targets.iter().min_by(|a, b| a.angle.total_cmp(&b.angle))?;
+    let min_angle = nearest.angle;
     const CLOSE_ANGLE_TIE_DEG: f64 = 3.0;
-    let close_candidates: Vec<(usize, f64)> = angles
-        .iter()
-        .copied()
-        .filter(|&(_, ang)| ang.is_finite() && (ang - min_angle) <= CLOSE_ANGLE_TIE_DEG)
-        .collect();
-
-    if close_candidates.is_empty() {
-        return None;
-    }
-    if close_candidates.len() == 1 || k == 0 {
-        return Some(candidates[close_candidates[0].0]);
+    targets.retain(|t| t.angle - min_angle <= CLOSE_ANGLE_TIE_DEG);
+    if targets.len() == 1 || k == 0 {
+        return Some(nearest);
     }
 
     // 寻找约 50ms 前的历史帧索引
     let t_curr = frame.timestamp_ms;
     let mut past_idx = k;
-    for j in (0..k).rev() {
+    // 500 Hz 下通常只需 25 帧；异常微小时间步不能令每一枪都回扫整局。
+    for j in (0..k).rev().take(1024) {
+        if !follows(&frames[j], &frames[j + 1]) {
+            break;
+        }
         past_idx = j;
         if t_curr - frames[j].timestamp_ms >= 50.0 {
             break;
         }
     }
+    if past_idx == k {
+        return Some(nearest);
+    }
     let past_frame = &frames[past_idx];
     let past_bots = active_bots(past_frame);
 
-    let mut best_idx = close_candidates[0].0;
+    let mut best = nearest;
     let mut best_score = f64::NEG_INFINITY;
 
-    for (idx, curr_ang) in close_candidates {
-        let bot = &candidates[idx];
+    for target in targets {
+        let curr_ang = target.angle;
+        let bot = &candidates[target.index];
         let past_pos = past_bots
             .iter()
             .find(|b| b.actor_id == bot.actor_id)
             .map(|b| b.pos)
             .unwrap_or(bot.pos);
-        let past_ang = sightline_angle_deg(past_frame.cam_pos, past_frame.cam_rot, past_pos);
         // 逼近量 = past_ang - curr_ang（正值表示视线正在向该目标靠拢）
-        let approach_gain = if past_ang.is_finite() {
-            past_ang - curr_ang
-        } else {
-            0.0
-        };
+        let approach_gain =
+            checked_sightline_angle(past_frame.cam_pos, past_frame.cam_rot, past_pos)
+                .map_or(0., |past_ang| past_ang - curr_ang);
         // 综合评分：在角度相近的候选中优先逼近速度更快、当前更近的目标
         let score = approach_gain - 0.25 * (curr_ang - min_angle);
-        if score > best_score {
+        // 同分时沿用原先按夹角稳定排序的优先级。
+        if score > best_score || (score == best_score && curr_ang < best.angle) {
             best_score = score;
-            best_idx = idx;
+            best = target;
         }
     }
 
-    Some(candidates[best_idx])
+    Some(best)
 }
 
 /// 开火事件检测结果
@@ -456,44 +564,6 @@ pub struct DetectedShot {
     pub used_backtrack: bool,
 }
 
-/// 命中计数是比「过去 50 ms 正在逼近哪个目标」更强的证据。
-/// 优先选择确实覆盖射线的碰撞体；重叠时优先唯一受伤或消失的目标。
-/// 未命中或异步采样没有任何靶面与射线相交时，保留原有的意图估计。
-fn lock_shot_target(
-    frames: &[WorldFrameSnapshot],
-    k: usize,
-    candidates: &[BotSnapshot],
-    hit: bool,
-) -> Option<BotSnapshot> {
-    if !hit || candidates.len() < 2 {
-        return lock_intended_target(frames, k, candidates);
-    }
-    let frame = &frames[k];
-    let intersected: Vec<_> = candidates
-        .iter()
-        .copied()
-        .filter(|b| project_aim_onto_bot(frame.cam_pos, frame.cam_rot, b).is_some_and(|p| p.r_norm <= 1.))
-        .collect();
-    if intersected.is_empty() {
-        return lock_intended_target(frames, k, candidates);
-    }
-    if intersected.len() > 1 && k > 0 && !frame.capture_gap {
-        let previous = active_bots(&frames[k - 1]);
-        let current = active_bots(frame);
-        let mut damaged = intersected.iter().filter(|bot| {
-            let before = previous.iter().find(|b| b.actor_id == bot.actor_id);
-            let after = current.iter().find(|b| b.actor_id == bot.actor_id);
-            before.is_some_and(|old| after.is_none_or(|new| new.health < old.health))
-        });
-        if let Some(only) = damaged.next() {
-            if damaged.next().is_none() {
-                return Some(*only);
-            }
-        }
-    }
-    lock_intended_target(frames, k, &intersected)
-}
-
 /// 扫描全部帧，识别开火帧、命中状态（当帧或向后 50ms 窗口）及 3D 靶面投影
 pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedShot> {
     if frames.len() < 2 {
@@ -504,9 +574,17 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
     let mut shot_indices: Vec<usize> = Vec::new();
     let mut hit_deltas = vec![0u32; frames.len()];
     let mut previous: Option<&WorldFrameSnapshot> = None;
-    for (k, f) in frames.iter().enumerate().filter(|(_, f)| f.weapon_counter_valid) {
+    for (k, f) in frames.iter().enumerate() {
+        // 即使断点帧没有计数器，也必须切断旧基线；新段的第一次有效读取只建基线。
+        if k > 0 && !follows(&frames[k - 1], f) {
+            previous = None;
+        }
+        if !f.weapon_counter_valid || !f.timestamp_ms.is_finite() {
+            continue;
+        }
         if let Some(prev) = previous {
-            if prev.weapon_actor_id == 0 || f.weapon_actor_id == 0
+            if prev.weapon_actor_id == 0
+                || f.weapon_actor_id == 0
                 || prev.weapon_actor_id == f.weapon_actor_id
             {
                 if f.shots_fired_total > prev.shots_fired_total {
@@ -526,9 +604,6 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
             .copied()
             .unwrap_or(frames.len());
         let t_shot = frames[k].timestamp_ms;
-        if !t_shot.is_finite() {
-            continue;
-        }
         let shot_weapon = frames[k].weapon_actor_id;
         let same_weapon = |a: u64, b: u64| a == 0 || b == 0 || a == b;
 
@@ -544,10 +619,13 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
             (shot_indices[shot_pos - 1] + 1).min(k)
         };
         for j in (back_start..k).rev() {
-            if !(0.0..=10.0).contains(&(t_shot - frames[j].timestamp_ms)) {
+            if !follows(&frames[j], &frames[j + 1])
+                || !(0.0..=10.0).contains(&(t_shot - frames[j].timestamp_ms))
+            {
                 break;
             }
-            if frames[j].weapon_counter_valid && !same_weapon(frames[j].weapon_actor_id, shot_weapon)
+            if frames[j].weapon_counter_valid
+                && !same_weapon(frames[j].weapon_actor_id, shot_weapon)
             {
                 break;
             }
@@ -559,7 +637,9 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
         }
         if !is_hit {
             for j in k..=next_shot_idx.min(frames.len() - 1) {
-                if !(0.0..=50.0).contains(&(frames[j].timestamp_ms - t_shot)) {
+                if (j > k && !follows(&frames[j - 1], &frames[j]))
+                    || !(0.0..=50.0).contains(&(frames[j].timestamp_ms - t_shot))
+                {
                     break;
                 }
                 if j > k
@@ -582,18 +662,18 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
         let used_backtrack = !std::ptr::eq(bots.as_ptr(), curr_bots.as_ptr());
 
         if let Some(target) = lock_shot_target(frames, k, bots, is_hit) {
-            if let Some(proj) = project_aim_onto_bot(frames[k].cam_pos, frames[k].cam_rot, &target)
-            {
-                shots.push(DetectedShot {
-                    shot_id: (shots.len() + 1) as u32,
-                    frame_idx: k,
-                    timestamp_ms: t_shot,
-                    is_hit,
-                    projection: proj,
-                    candidate_count: bots.len(),
-                    used_backtrack,
-                });
-            }
+            let Ok(shot_id) = u32::try_from(shots.len() + 1) else {
+                break;
+            };
+            shots.push(DetectedShot {
+                shot_id,
+                frame_idx: k,
+                timestamp_ms: t_shot,
+                is_hit,
+                projection: target.projection,
+                candidate_count: bots.len(),
+                used_backtrack,
+            });
         }
     }
 
@@ -602,6 +682,9 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
 
 /// 将 2D 方向角（度，E=0°, N=90°, W=180°, S=270°）映射为 8 方向扇区标签
 pub fn angle_deg_to_sector_8way(angle_deg: f64) -> &'static str {
+    if !angle_deg.is_finite() {
+        return "E";
+    }
     let mut a = angle_deg % 360.0;
     if a < 0.0 {
         a += 360.0;
