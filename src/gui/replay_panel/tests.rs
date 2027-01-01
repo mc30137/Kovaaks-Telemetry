@@ -360,6 +360,107 @@ fn perf_curve_handles_edge_cases_short_runs_and_gaps() {
 }
 
 #[test]
+fn rolling_windows_respect_capture_gaps_and_real_idle_frames() {
+    use crate::gui::replay_math::ReplayPerformance;
+    let base = ReplaySequence::build(&sample_replay(triple_frames()));
+    let mut f0 = base.frames[0].clone();
+    f0.yaw_deg = 0.0;
+    f0.pitch_deg = 0.0;
+    let ev0 = base.events[0];
+    let make_frame = |t_ms: f32| {
+        let mut f = f0.clone();
+        f.t_ms = t_ms;
+        f
+    };
+    let make_hit = |t_ms: u32| {
+        let mut e = ev0;
+        e.t_offset_ms = t_ms;
+        e.event_kind = KIND_HIT;
+        e
+    };
+
+    // 1. 断采反例：0–6s 与 14–20s 持续命中，6–14s 无帧；最差 5s 不得落入 6.5s 断采区间
+    let mut gapped = base.clone();
+    gapped.duration_ms = 20_000;
+    gapped.frames = (0..=12)
+        .map(|i| make_frame(i as f32 * 500.0))
+        .chain((28..=40).map(|i| make_frame(i as f32 * 500.0)))
+        .collect();
+    gapped.events = (0..=12)
+        .map(|i| make_hit(i * 500))
+        .chain((28..=40).map(|i| make_hit(i * 500)))
+        .collect();
+    for beam in [false, true] {
+        let perf = ReplayPerformance::build(&gapped, beam);
+        let low = perf.low.expect("expected valid low window");
+        let peak = perf.peak.expect("expected valid peak window");
+        assert!(
+            low <= 1000.0 || (14_000.0..=15_000.0).contains(&low),
+            "beam={beam} low={low} must stay inside continuous capture runs"
+        );
+        assert!(
+            peak <= 1000.0 || (14_000.0..=15_000.0).contains(&peak),
+            "beam={beam} peak={peak} must stay inside continuous capture runs"
+        );
+        assert_ne!(low, 6500.0);
+    }
+
+    // 2. 真实连续帧但中间未开火：必须保留中间 0 分最差窗口
+    //    末窗口 [15000, 20000] 含右端点 20000 共 11 击，高于 [0, 5000) 的 10 击
+    let mut idle = gapped.clone();
+    idle.frames = (0..=40).map(|i| make_frame(i as f32 * 500.0)).collect();
+    let idle_perf = ReplayPerformance::build(&idle, false);
+    assert_eq!(idle_perf.peak, Some(15_000.0));
+    assert!(
+        (6500.0..=9000.0).contains(&idle_perf.low.unwrap()),
+        "expected true zero-shot idle window, got {:?}",
+        idle_perf.low
+    );
+
+    // 3. 全部为不足 5s 碎片段（总覆盖 12s 但无单段 >=5s）：不产生窗口
+    let mut short_runs = base.clone();
+    short_runs.duration_ms = 18_000;
+    short_runs.frames = (0..=8)
+        .map(|i| make_frame(i as f32 * 500.0))
+        .chain((14..=22).map(|i| make_frame(i as f32 * 500.0)))
+        .chain((28..=36).map(|i| make_frame(i as f32 * 500.0)))
+        .collect();
+    short_runs.events = vec![make_hit(1000), make_hit(8000), make_hit(15000)];
+    let short_perf = ReplayPerformance::build(&short_runs, false);
+    assert_eq!(short_perf.peak, None);
+    assert_eq!(short_perf.low, None);
+
+    // 4. 单段不足 10s：不产生窗口
+    let mut under_10s = base.clone();
+    under_10s.duration_ms = 8_000;
+    under_10s.frames = (0..=16).map(|i| make_frame(i as f32 * 500.0)).collect();
+    under_10s.events = (0..=16).map(|i| make_hit(i * 500)).collect();
+    let under_perf = ReplayPerformance::build(&under_10s, false);
+    assert_eq!(under_perf.peak, None);
+    assert_eq!(under_perf.low, None);
+
+    // 5. 精确边界双 5s 段（0..=5s 全命中，8..=13s 全未命中，总覆盖 10s）
+    let mut exact = base.clone();
+    exact.duration_ms = 13_000;
+    exact.frames = (0..=10)
+        .map(|i| make_frame(i as f32 * 500.0))
+        .chain((16..=26).map(|i| make_frame(i as f32 * 500.0)))
+        .collect();
+    exact.events = (0..=10)
+        .map(|i| make_hit(i * 500))
+        .chain((16..=26).map(|i| {
+            let mut e = ev0;
+            e.t_offset_ms = i * 500;
+            e.event_kind = KIND_MISS;
+            e
+        }))
+        .collect();
+    let exact_perf = ReplayPerformance::build(&exact, false);
+    assert_eq!(exact_perf.peak, Some(0.0));
+    assert_eq!(exact_perf.low, Some(8000.0));
+}
+
+#[test]
 fn test_convex_hull_of_square_with_inner_points() {
     let pts = vec![
         Pos2::new(0.0, 0.0),

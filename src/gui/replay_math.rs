@@ -464,45 +464,7 @@ impl ReplayPerformance {
         }
         evidence.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        // 1. 保留工具栏「最佳 5s / 最差 5s」完整 5000ms 前向窗口逻辑不变
-        let end = seq.frames.last().map_or(seq.duration_ms, |f| {
-            (f.t_ms.ceil() as u32).min(seq.duration_ms)
-        });
-        let start = seq.frames.first().map_or(0, |f| f.t_ms.max(0.0) as u32);
-        if !evidence.is_empty() && (10_000..=MAX_PLOT_SPAN_MS).contains(&end.saturating_sub(start)) {
-            let mut win_samples: Vec<(f32, f32)> = Vec::new();
-            let (mut lo, mut hi, mut sum) = (0, 0, 0.0);
-            for a in (start..=end - 5000).step_by(500) {
-                let b = a + 5000;
-                while hi < evidence.len()
-                    && (evidence[hi].0 < b as f32 || (b == end && evidence[hi].0 == b as f32))
-                {
-                    sum += evidence[hi].1;
-                    hi += 1;
-                }
-                while lo < hi && evidence[lo].0 < a as f32 {
-                    sum -= evidence[lo].1;
-                    lo += 1;
-                }
-                if !beam || hi > lo {
-                    win_samples.push((a as f32, if beam { sum / (hi - lo) as f32 } else { sum }));
-                }
-            }
-            let min = win_samples
-                .iter()
-                .copied()
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            let max = win_samples
-                .iter()
-                .copied()
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let (Some((low_t, _)), Some((peak_t, _))) = (min, max) {
-                out.low = Some(low_t);
-                out.peak = Some(peak_t);
-            }
-        }
-
-        // 2. 按连续采集段生成中心加权平滑曲线（相邻帧间隔 > 1000ms 视作中断）
+        // 1. 先按连续采集段切分（相邻帧间隔 > 1000ms 视作中断），曲线与最佳/最差 5s 选窗共用同一语义
         let dur_f = seq.duration_ms as f32;
         let mut frame_runs: Vec<(f32, f32)> = Vec::new();
         if let Some(first_f) = seq.frames.first() {
@@ -524,10 +486,54 @@ impl ReplayPerformance {
         } else if !beam && !evidence.is_empty() {
             frame_runs.push((0.0, dur_f));
         }
-        if frame_runs.is_empty()
-            || frame_runs.iter().map(|(a, b)| b - a).sum::<f32>() > MAX_PLOT_SPAN_MS as f32
-        {
+        let total_covered_ms: f32 = frame_runs.iter().map(|(a, b)| b - a).sum();
+        if frame_runs.is_empty() || total_covered_ms > MAX_PLOT_SPAN_MS as f32 {
             return out;
+        }
+
+        // 2. 工具栏「最佳 5s / 最差 5s」仅在连续采集段内滑动 5000ms 前向窗口，
+        //    不将断采区间当作零分，同时保留有连续有效帧但未开火的点击零分窗口。
+        if !evidence.is_empty() && (10_000.0..=MAX_PLOT_SPAN_MS as f32).contains(&total_covered_ms) {
+            let mut win_samples: Vec<(f32, f32)> = Vec::new();
+            for &(run_start_f, run_end_f) in &frame_runs {
+                let run_start = run_start_f.max(0.0) as u32;
+                let run_end = (run_end_f.ceil() as u32).min(seq.duration_ms);
+                if run_end.saturating_sub(run_start) < 5000 {
+                    continue;
+                }
+                let start_idx = evidence.partition_point(|e| e.0 < run_start as f32);
+                let (mut lo, mut hi, mut sum) = (start_idx, start_idx, 0.0);
+                for a in (run_start..=run_end - 5000).step_by(500) {
+                    let b = a + 5000;
+                    while hi < evidence.len()
+                        && (evidence[hi].0 < b as f32
+                            || (b == run_end && evidence[hi].0 == b as f32))
+                    {
+                        sum += evidence[hi].1;
+                        hi += 1;
+                    }
+                    while lo < hi && evidence[lo].0 < a as f32 {
+                        sum -= evidence[lo].1;
+                        lo += 1;
+                    }
+                    if !beam || hi > lo {
+                        win_samples
+                            .push((a as f32, if beam { sum / (hi - lo) as f32 } else { sum }));
+                    }
+                }
+            }
+            let min = win_samples
+                .iter()
+                .copied()
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let max = win_samples
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let (Some((low_t, _)), Some((peak_t, _))) = (min, max) {
+                out.low = Some(low_t);
+                out.peak = Some(peak_t);
+            }
         }
 
         const STEP_MS: f32 = 250.0;
